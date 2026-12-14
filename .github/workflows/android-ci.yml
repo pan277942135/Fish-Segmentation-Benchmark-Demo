@@ -46,8 +46,12 @@ jobs:
           java -version
           javac -version
           echo "JAVA_HOME=$JAVA_HOME"
-          ./gradlew --version
-          ./gradlew --version | grep -E "Launcher JVM:.*21\." || (echo "ERROR: Gradle is not running on JDK 21!" && exit 1)
+          GRADLE_VER=$(./gradlew --version)
+          echo "$GRADLE_VER"
+          if ! echo "$GRADLE_VER" | grep -E -q "Launcher JVM:.*21\."; then
+            echo "ERROR: Gradle is not running on JDK 21!"
+            exit 1
+          fi
 
       - name: Generate CI debug keystore
         run: |
@@ -100,18 +104,19 @@ jobs:
           (cd dist && sha256sum FishSegBench-debug.apk > FishSegBench-debug.apk.sha256)
 
           AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 -type f | sort -V | tail -n 1)
-          BADGING=$("$AAPT2" dump badging dist/FishSegBench-debug.apk)
-          echo "$BADGING" | head -n 10
-
-          echo "$BADGING" | grep -q "name='com.aistudio.fishsegbench.kpwmqr'" || (echo "Application ID mismatch" && exit 1)
-          echo "$BADGING" | grep -q "sdkVersion:'28'" || (echo "minSdk != 28" && exit 1)
-          echo "$BADGING" | grep -q "targetSdkVersion:'36'" || (echo "targetSdk != 36" && exit 1)
-
-          unzip -l dist/FishSegBench-debug.apk | grep -q "lib/arm64-v8a/" || (echo "Missing arm64-v8a" && exit 1)
-          unzip -l dist/FishSegBench-debug.apk | grep -q "lib/x86_64/" || (echo "Missing x86_64" && exit 1)
-
+          export AAPT2
           python3 - << 'EOF'
-          import hashlib, sys, zipfile
+          import hashlib, os, subprocess, sys, zipfile
+
+          apk_path = "dist/FishSegBench-debug.apk"
+          aapt2 = os.environ["AAPT2"]
+          badging = subprocess.check_output([aapt2, "dump", "badging", apk_path], text=True)
+          for line in badging.splitlines()[:10]:
+              print(line)
+
+          assert "name='com.aistudio.fishsegbench.kpwmqr'" in badging, "Application ID mismatch"
+          assert ("minSdkVersion:'28'" in badging or "sdkVersion:'28'" in badging), "minSdk != 28"
+          assert "targetSdkVersion:'36'" in badging, "targetSdk != 36"
 
           expected = {
               "assets/models/magic_touch_v2_int8.task": "38431bc66b883404e8397f74c3579404315b9b52b04a46c6346fe906a7309b03",
@@ -121,9 +126,16 @@ jobs:
           }
 
           lines = ["FishSegBench-debug.apk Model Assets Verification", "=" * 52]
-          with zipfile.ZipFile("dist/FishSegBench-debug.apk", "r") as zf:
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              names = zf.namelist()
+              has_arm64 = any(n.startswith("lib/arm64-v8a/") for n in names)
+              has_x86_64 = any(n.startswith("lib/x86_64/") for n in names)
+              print(f"ABI_CHECK: arm64-v8a={has_arm64}, x86_64={has_x86_64}")
+              assert has_arm64 and has_x86_64, "Missing required ABIs"
+              lines.append(f"applicationId=com.aistudio.fishsegbench.kpwmqr | minSdk=28 | targetSdk=36 | ABIs=arm64-v8a,x86_64")
+
               for path, exp_sha in expected.items():
-                  if path not in zf.namelist():
+                  if path not in names:
                       print(f"ERROR: Missing {path} in APK!")
                       sys.exit(1)
                   data = zf.read(path)
