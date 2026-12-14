@@ -2,6 +2,8 @@ package com.example.mask
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import com.example.benchmark.core.BitmapLifecycleTracker
+import com.example.benchmark.core.NativeResourceCounter
 import com.example.benchmark.core.RawSegmentationResult
 import java.security.MessageDigest
 import kotlin.math.max
@@ -14,6 +16,7 @@ data class ProcessedMaskOutcome(
     val processedMaskBitmap: Bitmap,
     val binaryMask: BooleanArray,
     val maskAreaRatio: Double,
+    val largestComponentRatio: Double,
     val componentCountBeforeFilter: Int,
     val maskSha256: String
 )
@@ -29,7 +32,9 @@ class MaskProcessor {
         targetWidth: Int,
         targetHeight: Int,
         promptXNorm: Float,
-        promptYNorm: Float
+        promptYNorm: Float,
+        tracker: BitmapLifecycleTracker? = null,
+        nativeCounter: NativeResourceCounter? = null
     ): ProcessedMaskOutcome {
         val fullProbs = resizeBilinear(
             src = raw.probabilities,
@@ -50,8 +55,17 @@ class MaskProcessor {
         }
         val originalMaskBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         originalMaskBitmap.setPixels(origPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+        nativeCounter?.tempBitmapsCreated?.incrementAndGet()
+        tracker?.record(
+            stage = "MASK_PROCESSOR",
+            owner = "BenchmarkRunArtifacts",
+            bitmap = originalMaskBitmap,
+            recycledBefore = false,
+            action = "CREATE_ORIGINAL_MASK_BITMAP",
+            note = "probMask=${raw.probMaskWidth}x${raw.probMaskHeight} -> ${targetWidth}x${targetHeight}"
+        )
 
-        // Adaptive threshold if peak is valid (>=0.28) but slightly below 0.50
+        // Adaptive threshold if peak is valid (>=0.25) but slightly below 0.50
         val threshold = when {
             maxProb >= 0.50f -> 0.50f
             maxProb >= 0.25f -> maxProb * 0.6f
@@ -67,14 +81,14 @@ class MaskProcessor {
         // Connected component selection anchored near prompt point (falling back to largest component)
         val promptX = (promptXNorm * targetWidth).toInt().coerceIn(0, targetWidth - 1)
         val promptY = (promptYNorm * targetHeight).toInt().coerceIn(0, targetHeight - 1)
-        val (filteredBinary, componentCount) = keepPrimaryComponent(closed, targetWidth, targetHeight, promptX, promptY)
+        val ccResult = keepPrimaryComponent(closed, targetWidth, targetHeight, promptX, promptY)
 
         var foregroundCount = 0
         val procPixels = IntArray(totalPixels)
         val shaDigest = MessageDigest.getInstance("SHA-256")
         val byteRow = ByteArray(totalPixels)
         for (i in 0 until totalPixels) {
-            if (filteredBinary[i]) {
+            if (ccResult.filteredMask[i]) {
                 procPixels[i] = Color.WHITE
                 byteRow[i] = 1
                 foregroundCount++
@@ -88,18 +102,34 @@ class MaskProcessor {
 
         val processedMaskBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         processedMaskBitmap.setPixels(procPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
+        nativeCounter?.tempBitmapsCreated?.incrementAndGet()
+        tracker?.record(
+            stage = "MASK_PROCESSOR",
+            owner = "BenchmarkRunArtifacts",
+            bitmap = processedMaskBitmap,
+            recycledBefore = false,
+            action = "CREATE_PROCESSED_MASK_BITMAP",
+            note = "components=${ccResult.componentCount}, largestRatio=${String.format("%.3f", ccResult.largestComponentRatio)}"
+        )
 
         return ProcessedMaskOutcome(
             width = targetWidth,
             height = targetHeight,
             originalMaskBitmap = originalMaskBitmap,
             processedMaskBitmap = processedMaskBitmap,
-            binaryMask = filteredBinary,
+            binaryMask = ccResult.filteredMask,
             maskAreaRatio = foregroundCount.toDouble() / totalPixels.coerceAtLeast(1),
-            componentCountBeforeFilter = componentCount,
+            largestComponentRatio = ccResult.largestComponentRatio,
+            componentCountBeforeFilter = ccResult.componentCount,
             maskSha256 = maskSha
         )
     }
+
+    private data class ComponentFilterOutcome(
+        val filteredMask: BooleanArray,
+        val componentCount: Int,
+        val largestComponentRatio: Double
+    )
 
     private fun resizeBilinear(
         src: FloatArray,
@@ -150,7 +180,6 @@ class MaskProcessor {
     }
 
     private fun morphBox(src: BooleanArray, w: Int, h: Int, radius: Int, erode: Boolean): BooleanArray {
-        // Separable 1D horizontal then vertical pass for O(W*H) speed
         val tmp = BooleanArray(w * h)
         val out = BooleanArray(w * h)
         for (y in 0 until h) {
@@ -196,13 +225,15 @@ class MaskProcessor {
         h: Int,
         promptX: Int,
         promptY: Int
-    ): Pair<BooleanArray, Int> {
+    ): ComponentFilterOutcome {
         val total = w * h
         val labels = IntArray(total)
         val queue = IntArray(total)
         var currentLabel = 0
         val sizes = mutableListOf(0) // 1-indexed
         val containsPrompt = mutableListOf(false)
+        var totalForegroundBeforeFilter = 0
+        var maxComponentSize = 0
 
         for (i in 0 until total) {
             if (!binary[i] || labels[i] != 0) continue
@@ -237,11 +268,12 @@ class MaskProcessor {
             }
             sizes.add(size)
             containsPrompt.add(hasPrompt)
+            totalForegroundBeforeFilter += size
+            if (size > maxComponentSize) maxComponentSize = size
         }
 
-        if (currentLabel == 0) return BooleanArray(total) to 0
+        if (currentLabel == 0) return ComponentFilterOutcome(BooleanArray(total), 0, 0.0)
 
-        // Pick largest component containing prompt; if none touches prompt, pick largest overall
         var bestLabel = 1
         var bestScore = -1
         for (lbl in 1..currentLabel) {
@@ -254,6 +286,10 @@ class MaskProcessor {
         }
 
         val out = BooleanArray(total) { idx -> labels[idx] == bestLabel }
-        return out to currentLabel
+        val largestRatio = if (totalForegroundBeforeFilter > 0) {
+            maxComponentSize.toDouble() / totalForegroundBeforeFilter.toDouble()
+        } else 0.0
+
+        return ComponentFilterOutcome(out, currentLabel, largestRatio)
     }
 }

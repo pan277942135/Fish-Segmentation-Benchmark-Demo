@@ -27,28 +27,43 @@ class TelemetryMonitor(private val context: Context) {
     fun captureSample(phase: String, originNs: Long): MemorySample {
         val rt = Runtime.getRuntime()
         val javaHeapUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0)
-        val nativeHeapMb = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
-        val appPssMb = readPssMb()
+        val nativeHeapAllocMb = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+        val nativeHeapSizeMb = Debug.getNativeHeapSize() / (1024.0 * 1024.0)
+
+        var totalPssMb = 0.0
+        var totalPrivDirtyMb = 0.0
+        var nativePrivDirtyMb = 0.0
+        var dalvikPrivDirtyMb = 0.0
+
+        try {
+            val memInfo = Debug.MemoryInfo()
+            Debug.getMemoryInfo(memInfo)
+            totalPssMb = memInfo.totalPss / 1024.0
+            totalPrivDirtyMb = memInfo.totalPrivateDirty / 1024.0
+            nativePrivDirtyMb = memInfo.nativePrivateDirty / 1024.0
+            dalvikPrivDirtyMb = memInfo.dalvikPrivateDirty / 1024.0
+        } catch (_: Throwable) {
+            totalPssMb = try {
+                Debug.getPss() / 1024.0
+            } catch (_: Throwable) {
+                0.0
+            }
+        }
+
         val sysAvailMb = readSystemAvailMb()
 
         return MemorySample(
             timestampOffsetMs = ((nowNs() - originNs).coerceAtLeast(0L)) / 1_000_000L,
             phase = phase,
             javaHeapUsedMb = javaHeapUsedMb,
-            nativeHeapAllocatedMb = nativeHeapMb,
-            appPssMb = appPssMb,
+            nativeHeapAllocatedMb = nativeHeapAllocMb,
+            nativeHeapSizeMb = nativeHeapSizeMb,
+            appPssMb = totalPssMb,
+            appPrivateDirtyMb = totalPrivDirtyMb,
+            nativePrivateDirtyMb = nativePrivDirtyMb,
+            dalvikPrivateDirtyMb = dalvikPrivDirtyMb,
             systemAvailMb = sysAvailMb
         )
-    }
-
-    private fun readPssMb(): Double {
-        return try {
-            val memInfo = Debug.MemoryInfo()
-            Debug.getMemoryInfo(memInfo)
-            memInfo.totalPss / 1024.0
-        } catch (_: Throwable) {
-            Debug.getPss() / 1024.0
-        }
     }
 
     private fun readSystemAvailMb(): Double {
@@ -112,7 +127,7 @@ class TelemetryMonitor(private val context: Context) {
         intervalMs: Long = 50L
     ): Pair<MutableList<MemorySample>, Job> {
         val list = Collections.synchronizedList(mutableListOf<MemorySample>())
-        val job = scope.launch {
+        val job = scope.launch(kotlinx.coroutines.Dispatchers.Default) {
             while (isActive) {
                 list.add(captureSample("INFERENCE_TICK", originNs))
                 delay(intervalMs)

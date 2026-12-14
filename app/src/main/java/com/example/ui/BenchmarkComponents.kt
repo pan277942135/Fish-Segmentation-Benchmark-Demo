@@ -74,10 +74,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.benchmark.core.CandidateModel
 import com.example.benchmark.core.ContourPoint
+import com.example.benchmark.core.MatrixSlotItem
 import com.example.benchmark.core.ModelRegistry
 import com.example.benchmark.core.RunStatus
 import com.example.data.BenchmarkRunEntity
 import com.example.data.ModelAggregateStats
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -429,11 +432,21 @@ fun ContourResultDisplayCard(
                         content = badgeColors.second
                     )
                     Text(
-                        text = "轮廓点数: ${e.contourPointCount} · Mask占比: ${String.format(Locale.US, "%.1f%%", e.maskAreaRatio * 100)}",
+                        text = "点数:${e.contourPointCount} · 面积:${String.format(Locale.US, "%.1f%%", e.maskAreaRatio * 100)} · 最大连通:${String.format(Locale.US, "%.0f%%", e.largestComponentRatio * 100)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                val refInfo = if (e.referenceIou != null && e.referenceDice != null) {
+                    "IoU:${String.format(Locale.US, "%.3f", e.referenceIou)} · Dice:${String.format(Locale.US, "%.3f", e.referenceDice)}"
+                } else {
+                    "参考Mask: 无"
+                }
+                Text(
+                    text = "提示包含:${if (e.promptContainment) "YES" else "NO"} · 轮廓闭合:${if (e.contourClosure) "YES" else "NO"} · 平滑度:${String.format(Locale.US, "%.2f", e.boundarySmoothness)} · $refInfo",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
         }
     }
@@ -560,7 +573,7 @@ fun TelemetryDashboardCard(entity: BenchmarkRunEntity) {
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Java ${fmt1(entity.javaHeapPeakMb)}MB · Native ${fmt1(entity.nativeHeapPeakMb)}MB",
+                    text = "Java ${fmt1(entity.javaHeapPeakMb)}MB · Native ${fmt1(entity.nativeHeapPeakMb)}MB · PrivDirty ${fmt1(entity.totalPrivateDirtyPeakMb)}MB (Native ${fmt1(entity.nativePrivateDirtyPeakMb)}MB)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -570,6 +583,11 @@ fun TelemetryDashboardCard(entity: BenchmarkRunEntity) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            Text(
+                text = "协议: ${entity.comparisonMode} · Detector: ${entity.detectorStatus.ifBlank { entity.promptSource }} · 几何: ${entity.roiGeometryMode} · 健康态: ${entity.postErrorModelState}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Text(
                 text = "PSS 轨迹: 加载前 ${fmt1(entity.appPssBeforeLoadMb)}MB → 加载后 ${fmt1(entity.appPssAfterLoadMb)}MB → 峰值 ${fmt1(entity.appPssPeakMb)}MB" +
                     if (entity.appPssAfterReleaseMb > 0.0) " → 释放后 ${fmt1(entity.appPssAfterReleaseMb)}MB" else "",
@@ -791,6 +809,91 @@ fun ModelRegistryBottomSheet(onDismiss: () -> Unit) {
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.tertiary
                         )
+                    }
+                }
+            }
+            item { Spacer(modifier = Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TestMatrixBottomSheet(
+    slots: List<MatrixSlotItem>,
+    onPickSlotPhoto: (String) -> Unit,
+    onPickBatchFill: () -> Unit,
+    onSeedSampleSlots: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val assignedCount = slots.count { it.image != null }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
+                Text(
+                    text = "5类测试矩阵配置 ($assignedCount/${slots.size} 槽位已就绪)",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Text(
+                    text = "每类场景提供2个固定槽位（建议从相册选取真实钓鱼照片）；支持固定提示对照 (1冷+2热) 与自动检测对照。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onPickBatchFill,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("批量导入(最多10张)")
+                    }
+                    OutlinedButton(
+                        onClick = onSeedSampleSlots,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("内置示例填充")
+                    }
+                }
+            }
+
+            items(slots, key = { it.slotId }) { slot ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${slot.category.label} · ${slot.slotId.takeLast(1)}",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = slot.image?.let {
+                                    "${it.displayName} (${it.width}×${it.height} · ${slot.imageSourceType})"
+                                } ?: "未指派图片",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (slot.image != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(onClick = { onPickSlotPhoto(slot.slotId) }) {
+                            Text(if (slot.image == null) "选图" else "更换")
+                        }
                     }
                 }
             }

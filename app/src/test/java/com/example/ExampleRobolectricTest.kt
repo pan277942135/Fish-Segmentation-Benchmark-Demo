@@ -147,12 +147,30 @@ class ExampleRobolectricTest {
         assertTrue(zipFile.exists())
 
         ZipFile(zipFile).use { zf ->
-            assertNotNull(zf.getEntry("FishSeg_Benchmark_Evidence/manifest.json"))
-            assertNotNull(zf.getEntry("FishSeg_Benchmark_Evidence/model_registry.json"))
-            assertNotNull(zf.getEntry("FishSeg_Benchmark_Evidence/benchmark_raw.csv"))
-            assertNotNull(zf.getEntry("FishSeg_Benchmark_Evidence/benchmark_summary.csv"))
-            assertNotNull(zf.getEntry("FishSeg_Benchmark_Evidence/errors.jsonl"))
-            assertNotNull(zf.getEntry("FishSeg_Benchmark_Evidence/checksums.sha256"))
+            listOf(
+                "manifest.json",
+                "build_info.json",
+                "apk_build_identity.json",
+                "device_info.json",
+                "model_registry.json",
+                "benchmark_raw.csv",
+                "benchmark_summary.csv",
+                "memory_samples.csv",
+                "errors.jsonl",
+                "full_stacktrace.txt",
+                "bitmap_lifecycle.csv",
+                "native_resource_lifecycle.csv",
+                "model_release_report.json",
+                "detector_comparison.csv",
+                "fixed_prompt_comparison.csv",
+                "memory_stability.csv",
+                "roi_geometry_comparison.csv",
+                "segmentation_quality.csv",
+                "test_matrix.csv",
+                "checksums.sha256"
+            ).forEach { entry ->
+                assertNotNull("Missing ZIP entry $entry", zf.getEntry("FishSeg_Benchmark_Evidence/$entry"))
+            }
         }
     }
 

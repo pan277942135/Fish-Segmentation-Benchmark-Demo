@@ -6,9 +6,12 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import com.example.benchmark.core.BitmapLifecycleTracker
 import com.example.benchmark.core.ContourPoint
 import com.example.benchmark.core.ContourResult
 import com.example.benchmark.core.DetectorResult
+import com.example.benchmark.core.NativeResourceCounter
+import com.example.benchmark.core.QualityMetricsCalculator
 import com.example.mask.ProcessedMaskOutcome
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -37,7 +40,6 @@ class ContourEngine {
             return mask[(py - 1) * w + (px - 1)]
         }
 
-        // Find top-most, left-most foreground pixel in padded coordinates
         var startX = -1
         var startY = -1
         outer@ for (py in 1..ph - 2) {
@@ -54,7 +56,6 @@ class ContourEngine {
         val boundary = ArrayList<ContourPoint>(1024)
         var cx = startX
         var cy = startY
-        // Backtrack entry pixel was (startX - 1, startY) -> West (direction index 6)
         var backDir = 6
         val maxSteps = (w + h) * 8 + 4096
         var steps = 0
@@ -65,21 +66,18 @@ class ContourEngine {
         while (steps < maxSteps) {
             steps++
             var foundNext = false
-            // Search clockwise starting from (backDir + 1) % 8
             for (offset in 1..8) {
                 val dir = (backDir + offset) % 8
                 val nx = cx + dx[dir]
                 val ny = cy + dy[dir]
                 if (isFg(nx, ny)) {
                     if (cx == startX && cy == startY && firstStepDir == dir && boundary.size > 3) {
-                        // Jacob's stopping criterion: re-entered start pixel via same outgoing transition
                         foundNext = false
                         break
                     }
                     if (cx == startX && cy == startY && firstStepDir == -1) {
                         firstStepDir = dir
                     }
-                    // New backtrack direction is opposite of entry direction into (nx, ny)
                     backDir = (dir + 4) % 8
                     cx = nx
                     cy = ny
@@ -89,19 +87,15 @@ class ContourEngine {
                 }
             }
             if (!foundNext) break
-            if (cx == startX && cy == startY && boundary.size > 4 && firstStepDir != -1) {
-                // Peek if next transition matches firstStepDir; loop check above handles Jacob's criterion,
-                // also stop cleanly when returning to start with enough points on simple closed loop
-                val nextCheckDir = (backDir + 1) % 8
-                if (boundary.size > 16) {
-                    // Continue one iteration for exact Jacob check
-                }
-            }
         }
 
         if (boundary.size < 6) return null
 
-        // Light Douglas-Peucker simplification preserving head, fins, and tail curvature
+        val firstPt = boundary.first()
+        val lastPt = boundary.last()
+        val closureGapPx = hypot((lastPt.x - firstPt.x).toDouble(), (lastPt.y - firstPt.y).toDouble())
+        val isBoundaryClosed = closureGapPx <= 2.5
+
         val epsilon = max(1.2f, max(w, h) * 0.0022f)
         val simplified = simplifyClosedPolygon(boundary, epsilon)
         if (simplified.size < 4) return null
@@ -115,25 +109,52 @@ class ContourEngine {
             )
         }
 
-        return ContourResult(
+        val partial = ContourResult(
             pointsNormalized = normalized,
             pointsPixel = simplified,
             perimeterPx = perimeter,
             areaPx = area,
             maskAreaRatio = maskOutcome.maskAreaRatio,
-            componentCountBeforeFilter = maskOutcome.componentCountBeforeFilter
+            componentCountBeforeFilter = maskOutcome.componentCountBeforeFilter,
+            boundaryClosed = isBoundaryClosed && area > 0.0,
+            boundarySmoothness = 0.0
         )
+        val smoothness = QualityMetricsCalculator.computeBoundarySmoothness(partial)
+        return partial.copy(boundarySmoothness = smoothness)
     }
 
     fun renderOverlayBitmap(
         original: Bitmap,
         maskOutcome: ProcessedMaskOutcome,
         contour: ContourResult,
-        detector: DetectorResult
+        detector: DetectorResult,
+        tracker: BitmapLifecycleTracker? = null,
+        nativeCounter: NativeResourceCounter? = null
     ): Bitmap {
+        check(!original.isRecycled) {
+            "Can't render contour overlay: caller original Bitmap (${original.width}x${original.height}) was already recycled"
+        }
+        tracker?.record(
+            stage = "CONTOUR_OVERLAY",
+            owner = "ContourEngine",
+            bitmap = original,
+            recycledBefore = original.isRecycled,
+            action = "COPY_ORIGINAL_FOR_OVERLAY",
+            note = "original verified intact"
+        )
+
         val w = original.width
         val h = original.height
         val out = original.copy(Bitmap.Config.ARGB_8888, true)
+        nativeCounter?.tempBitmapsCreated?.incrementAndGet()
+        tracker?.record(
+            stage = "CONTOUR_OVERLAY",
+            owner = "BenchmarkRunArtifacts",
+            bitmap = out,
+            recycledBefore = false,
+            action = "CREATE_OVERLAY_BITMAP",
+            note = "mutable ARGB_8888 overlay"
+        )
         val canvas = Canvas(out)
 
         // Draw translucent cyan mask tint directly over foreground pixels
@@ -144,10 +165,21 @@ class ContourEngine {
             if (mask[i]) tintPixels[i] = tintColor
         }
         val tintBitmap = Bitmap.createBitmap(tintPixels, w, h, Bitmap.Config.ARGB_8888)
-        canvas.drawBitmap(tintBitmap, 0f, 0f, null)
-        tintBitmap.recycle()
+        nativeCounter?.tempBitmapsCreated?.incrementAndGet()
+        try {
+            canvas.drawBitmap(tintBitmap, 0f, 0f, null)
+        } finally {
+            nativeCounter?.safeRecycleTempBitmap(
+                bmp = tintBitmap,
+                callerOwned = original,
+                tracker = tracker,
+                stage = "CONTOUR_OVERLAY",
+                owner = "ContourEngine"
+            ) ?: run {
+                if (!tintBitmap.isRecycled) tintBitmap.recycle()
+            }
+        }
 
-        // Draw closed fish contour vector path
         val path = Path()
         contour.pointsPixel.forEachIndexed { idx, pt ->
             if (idx == 0) path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y)
@@ -172,7 +204,6 @@ class ContourEngine {
         canvas.drawPath(path, glowPaint)
         canvas.drawPath(path, linePaint)
 
-        // Draw subtle dashed-style detector box & prompt point marker
         val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             color = Color.argb(180, 255, 183, 77)

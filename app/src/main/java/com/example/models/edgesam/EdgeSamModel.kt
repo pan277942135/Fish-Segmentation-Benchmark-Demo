@@ -11,6 +11,7 @@ import com.example.benchmark.core.CandidateModel
 import com.example.benchmark.core.FishSegmentationModel
 import com.example.benchmark.core.InferenceBackend
 import com.example.benchmark.core.ModelInitOutcome
+import com.example.benchmark.core.NativeResourceCounter
 import com.example.benchmark.core.RawSegmentationResult
 import com.example.benchmark.core.SegmentationRequest
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +33,7 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
     private var activeThreadConfig: String = "intraOp=4"
     private var fallbackOccurred: Boolean = false
     private var fallbackReason: String? = null
+    private var healthy: Boolean = true
 
     override val isInitialized: Boolean
         get() = encoderSession != null && decoderSession != null
@@ -39,67 +41,96 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
     override val activeBackendLabel: String
         get() = currentBackendLabel
 
-    override suspend fun initialize(backend: InferenceBackend, cpuThreads: Int): ModelInitOutcome =
-        withContext(Dispatchers.IO) {
-            val tStart = SystemClock.elapsedRealtimeNanos()
-            if (encoderSession != null && decoderSession != null) {
-                return@withContext ModelInitOutcome(
-                    initDurationMs = (SystemClock.elapsedRealtimeNanos() - tStart) / 1_000_000.0,
-                    wasColdStart = false,
-                    actualBackend = currentBackendLabel,
-                    fallbackOccurred = fallbackOccurred,
-                    fallbackReason = fallbackReason
-                )
-            }
-
-            fallbackOccurred = false
-            fallbackReason = null
-
-            val env = OrtEnvironment.getEnvironment()
-            ortEnv = env
-            val encFile = ensureAssetCopied("models/edge_sam_3x_encoder.onnx")
-            val decFile = ensureAssetCopied("models/edge_sam_3x_decoder.onnx")
-
-            val threads = cpuThreads.coerceIn(1, 8)
-            activeThreadConfig = "intraOp=$threads"
-
-            val useNnapi = backend == InferenceBackend.NNAPI
-            if (backend == InferenceBackend.GPU) {
-                fallbackOccurred = true
-                fallbackReason = "ONNX Runtime Android build uses CPU/NNAPI providers; GPU mapped to CPU."
-            }
-
-            try {
-                val opts = createSessionOptions(threads, enableNnapi = useNnapi)
-                currentBackendLabel = if (useNnapi) "ORT_NNAPI" else "ORT_CPU"
-                encoderSession = env.createSession(encFile.absolutePath, opts)
-                decoderSession = env.createSession(decFile.absolutePath, opts)
-            } catch (t: Throwable) {
-                if (useNnapi) {
-                    fallbackOccurred = true
-                    fallbackReason = "NNAPI execution failed (${t.message}); fell back to ORT CPU."
-                    encoderSession?.close()
-                    decoderSession?.close()
-                    val cpuOpts = createSessionOptions(threads, enableNnapi = false)
-                    currentBackendLabel = "ORT_CPU_FALLBACK"
-                    encoderSession = env.createSession(encFile.absolutePath, cpuOpts)
-                    decoderSession = env.createSession(decFile.absolutePath, cpuOpts)
-                } else {
-                    throw t
-                }
-            }
-
-            val elapsedMs = (SystemClock.elapsedRealtimeNanos() - tStart) / 1_000_000.0
-            ModelInitOutcome(
-                initDurationMs = elapsedMs,
-                wasColdStart = true,
+    override suspend fun initialize(
+        backend: InferenceBackend,
+        cpuThreads: Int,
+        nativeCounter: NativeResourceCounter?
+    ): ModelInitOutcome = withContext(Dispatchers.IO) {
+        val tStart = SystemClock.elapsedRealtimeNanos()
+        if (encoderSession != null && decoderSession != null && healthy) {
+            return@withContext ModelInitOutcome(
+                initDurationMs = (SystemClock.elapsedRealtimeNanos() - tStart) / 1_000_000.0,
+                wasColdStart = false,
                 actualBackend = currentBackendLabel,
                 fallbackOccurred = fallbackOccurred,
                 fallbackReason = fallbackReason
             )
         }
 
-    private fun createSessionOptions(threads: Int, enableNnapi: Boolean): OrtSession.SessionOptions {
+        if (encoderSession != null || decoderSession != null) {
+            release(nativeCounter)
+        }
+
+        fallbackOccurred = false
+        fallbackReason = null
+
+        val env = OrtEnvironment.getEnvironment()
+        ortEnv = env
+        val encFile = ensureAssetCopied("models/edge_sam_3x_encoder.onnx")
+        val decFile = ensureAssetCopied("models/edge_sam_3x_decoder.onnx")
+
+        val threads = cpuThreads.coerceIn(1, 8)
+        activeThreadConfig = "intraOp=$threads"
+
+        val useNnapi = backend == InferenceBackend.NNAPI
+        if (backend == InferenceBackend.GPU) {
+            fallbackOccurred = true
+            fallbackReason = "ONNX Runtime Android build uses CPU/NNAPI providers; GPU mapped to CPU."
+        }
+
+        try {
+            val opts = createSessionOptions(threads, enableNnapi = useNnapi, nativeCounter = nativeCounter)
+            try {
+                currentBackendLabel = if (useNnapi) "ORT_NNAPI" else "ORT_CPU"
+                encoderSession = env.createSession(encFile.absolutePath, opts).also {
+                    nativeCounter?.sessionsCreated?.incrementAndGet()
+                }
+                decoderSession = env.createSession(decFile.absolutePath, opts).also {
+                    nativeCounter?.sessionsCreated?.incrementAndGet()
+                }
+            } finally {
+                closeSessionOptions(opts, nativeCounter)
+            }
+        } catch (t: Throwable) {
+            if (useNnapi) {
+                fallbackOccurred = true
+                fallbackReason = "NNAPI execution failed (${t.message}); fell back to ORT CPU."
+                closeSessionsOnly(nativeCounter)
+                val cpuOpts = createSessionOptions(threads, enableNnapi = false, nativeCounter = nativeCounter)
+                try {
+                    currentBackendLabel = "ORT_CPU_FALLBACK"
+                    encoderSession = env.createSession(encFile.absolutePath, cpuOpts).also {
+                        nativeCounter?.sessionsCreated?.incrementAndGet()
+                    }
+                    decoderSession = env.createSession(decFile.absolutePath, cpuOpts).also {
+                        nativeCounter?.sessionsCreated?.incrementAndGet()
+                    }
+                } finally {
+                    closeSessionOptions(cpuOpts, nativeCounter)
+                }
+            } else {
+                closeSessionsOnly(nativeCounter)
+                throw t
+            }
+        }
+
+        healthy = encoderSession != null && decoderSession != null
+        val elapsedMs = (SystemClock.elapsedRealtimeNanos() - tStart) / 1_000_000.0
+        ModelInitOutcome(
+            initDurationMs = elapsedMs,
+            wasColdStart = true,
+            actualBackend = currentBackendLabel,
+            fallbackOccurred = fallbackOccurred,
+            fallbackReason = fallbackReason
+        )
+    }
+
+    private fun createSessionOptions(
+        threads: Int,
+        enableNnapi: Boolean,
+        nativeCounter: NativeResourceCounter?
+    ): OrtSession.SessionOptions {
+        nativeCounter?.sessionOptionsCreated?.incrementAndGet()
         return OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -109,26 +140,69 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
         }
     }
 
+    private fun closeSessionOptions(opts: OrtSession.SessionOptions?, nativeCounter: NativeResourceCounter?) {
+        if (opts == null) return
+        try {
+            opts.close()
+            nativeCounter?.sessionOptionsClosed?.incrementAndGet()
+        } catch (_: Throwable) {
+        }
+    }
+
     override suspend fun segment(request: SegmentationRequest): RawSegmentationResult =
         withContext(Dispatchers.Default) {
             val env = ortEnv ?: error("EdgeSAM ORT environment unavailable")
             val enc = encoderSession ?: error("EdgeSAM encoder not initialized")
             val dec = decoderSession ?: error("EdgeSAM decoder not initialized")
 
+            val tracker = request.bitmapTracker
+            val counter = request.nativeCounter
+            val src = request.imageBitmap
+            check(!src.isRecycled) { "Caller imageBitmap recycled before EdgeSAM segment()" }
+            tracker?.record(
+                stage = "MODEL_B_PRE",
+                owner = "Caller(LoadedImageInput)",
+                bitmap = src,
+                recycledBefore = src.isRecycled,
+                action = "VERIFY_CALLER_BITMAP_INTACT",
+                note = "EdgeSAM input verified"
+            )
+
             val targetSize = 1024
             val tPreStart = SystemClock.elapsedRealtimeNanos()
 
-            val src = request.imageBitmap
             val origW = src.width
             val origH = src.height
             val scale = targetSize.toFloat() / max(origW, origH).toFloat()
             val newW = (origW * scale).roundToInt().coerceIn(1, targetSize)
             val newH = (origH * scale).roundToInt().coerceIn(1, targetSize)
 
-            val resized = Bitmap.createScaledBitmap(src, newW, newH, true)
             val pixels = IntArray(newW * newH)
-            resized.getPixels(pixels, 0, newW, 0, 0, newW, newH)
-            if (resized != src) resized.recycle()
+            val resized = Bitmap.createScaledBitmap(src, newW, newH, true)
+            if (resized !== src) {
+                counter?.tempBitmapsCreated?.incrementAndGet()
+                tracker?.record(
+                    stage = "MODEL_B_PRE",
+                    owner = "EdgeSamModel",
+                    bitmap = resized,
+                    recycledBefore = false,
+                    action = "CREATE_SCALED_BITMAP",
+                    note = "${newW}x${newH}"
+                )
+            }
+            try {
+                resized.getPixels(pixels, 0, newW, 0, 0, newW, newH)
+            } finally {
+                counter?.safeRecycleTempBitmap(
+                    bmp = resized,
+                    callerOwned = src,
+                    tracker = tracker,
+                    stage = "MODEL_B_PRE",
+                    owner = "EdgeSamModel"
+                ) ?: run {
+                    if (resized !== src && !resized.isRecycled) resized.recycle()
+                }
+            }
 
             // NCHW [1, 3, 1024, 1024], normalized with SAM mean/std then zero-padded on bottom-right
             val planeSize = targetSize * targetSize
@@ -153,13 +227,7 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
             }
 
             val encInputName = enc.inputNames.firstOrNull() ?: "image"
-            val encInputTensor = OnnxTensor.createTensor(
-                env,
-                FloatBuffer.wrap(imgArray),
-                longArrayOf(1, 3, targetSize.toLong(), targetSize.toLong())
-            )
-            val tPreEnd = SystemClock.elapsedRealtimeNanos()
-
+            var encInputTensor: OnnxTensor? = null
             var encResult: OrtSession.Result? = null
             var embTensor: OnnxTensor? = null
             var coordsTensor: OnnxTensor? = null
@@ -167,9 +235,18 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
             var decResult: OrtSession.Result? = null
 
             try {
+                encInputTensor = OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(imgArray),
+                    longArrayOf(1, 3, targetSize.toLong(), targetSize.toLong())
+                ).also { counter?.inputTensorsCreated?.incrementAndGet() }
+                val tPreEnd = SystemClock.elapsedRealtimeNanos()
+
                 // 1. Encoder execution
                 val tEncExecStart = SystemClock.elapsedRealtimeNanos()
-                encResult = enc.run(mapOf(encInputName to encInputTensor))
+                encResult = enc.run(mapOf(encInputName to encInputTensor)).also {
+                    counter?.resultObjectsCreated?.incrementAndGet()
+                }
                 val tEncExecEnd = SystemClock.elapsedRealtimeNanos()
 
                 // 2. Encoder output read
@@ -179,6 +256,20 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                 val embCopy = FloatArray(embBuf.remaining())
                 embBuf.get(embCopy)
                 val tEncReadEnd = SystemClock.elapsedRealtimeNanos()
+
+                // Close encoder result & input immediately before decoder phase to reduce simultaneous native peak
+                try {
+                    encResult.close()
+                    counter?.resultObjectsClosed?.incrementAndGet()
+                    encResult = null
+                } catch (_: Throwable) {
+                }
+                try {
+                    encInputTensor.close()
+                    counter?.inputTensorsClosed?.incrementAndGet()
+                    encInputTensor = null
+                } catch (_: Throwable) {
+                }
 
                 // Prepare bounding box + center positive point in 1024x1024 scaled space
                 val box = request.detectorResult.boundingBoxNorm
@@ -190,9 +281,15 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                 )
                 val labels = floatArrayOf(2f, 3f, 1f)
 
-                embTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(embCopy), embShape)
-                coordsTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(coords), longArrayOf(1, 3, 2))
-                labelsTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(labels), longArrayOf(1, 3))
+                embTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(embCopy), embShape).also {
+                    counter?.inputTensorsCreated?.incrementAndGet()
+                }
+                coordsTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(coords), longArrayOf(1, 3, 2)).also {
+                    counter?.inputTensorsCreated?.incrementAndGet()
+                }
+                labelsTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(labels), longArrayOf(1, 3)).also {
+                    counter?.inputTensorsCreated?.incrementAndGet()
+                }
 
                 // 3. Decoder execution
                 val tDecExecStart = SystemClock.elapsedRealtimeNanos()
@@ -202,7 +299,7 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                         "point_coords" to coordsTensor,
                         "point_labels" to labelsTensor
                     )
-                )
+                ).also { counter?.resultObjectsCreated?.incrementAndGet() }
                 val tDecExecEnd = SystemClock.elapsedRealtimeNanos()
 
                 // 4. Decoder output read: scores [1, M], masks [1, M, mh, mw]
@@ -229,7 +326,6 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                 val allMasks = FloatArray(masksBuf.remaining())
                 masksBuf.get(allMasks)
 
-                // Crop valid region out of 1024-padded decoder mask (newW/1024, newH/1024)
                 val validMaskW = ((newW.toFloat() / targetSize) * mw).roundToInt().coerceIn(1, mw)
                 val validMaskH = ((newH.toFloat() / targetSize) * mh).roundToInt().coerceIn(1, mh)
                 val offset = bestIdx * mh * mw
@@ -265,31 +361,87 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                     decoderExecMs = decExecMs,
                     decoderOutputReadMs = decReadMs
                 )
+            } catch (t: Throwable) {
+                healthy = false
+                throw t
             } finally {
-                try { decResult?.close() } catch (_: Throwable) {}
-                try { labelsTensor?.close() } catch (_: Throwable) {}
-                try { coordsTensor?.close() } catch (_: Throwable) {}
-                try { embTensor?.close() } catch (_: Throwable) {}
-                try { encResult?.close() } catch (_: Throwable) {}
-                try { encInputTensor.close() } catch (_: Throwable) {}
+                decResult?.let {
+                    try {
+                        it.close()
+                        counter?.resultObjectsClosed?.incrementAndGet()
+                    } catch (_: Throwable) {
+                    }
+                }
+                labelsTensor?.let {
+                    try {
+                        it.close()
+                        counter?.inputTensorsClosed?.incrementAndGet()
+                    } catch (_: Throwable) {
+                    }
+                }
+                coordsTensor?.let {
+                    try {
+                        it.close()
+                        counter?.inputTensorsClosed?.incrementAndGet()
+                    } catch (_: Throwable) {
+                    }
+                }
+                embTensor?.let {
+                    try {
+                        it.close()
+                        counter?.inputTensorsClosed?.incrementAndGet()
+                    } catch (_: Throwable) {
+                    }
+                }
+                encResult?.let {
+                    try {
+                        it.close()
+                        counter?.resultObjectsClosed?.incrementAndGet()
+                    } catch (_: Throwable) {
+                    }
+                }
+                encInputTensor?.let {
+                    try {
+                        it.close()
+                        counter?.inputTensorsClosed?.incrementAndGet()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }
 
-    override suspend fun release(): Double = withContext(Dispatchers.IO) {
+    override suspend fun release(nativeCounter: NativeResourceCounter?): Double = withContext(Dispatchers.IO) {
         val tStart = SystemClock.elapsedRealtimeNanos()
-        try {
-            decoderSession?.close()
-        } catch (_: Throwable) {
+        nativeCounter?.releaseCalled?.set(true)
+        closeSessionsOnly(nativeCounter)
+        currentBackendLabel = "UNLOADED"
+        healthy = true
+        nativeCounter?.releaseSuccess?.set(encoderSession == null && decoderSession == null)
+        (SystemClock.elapsedRealtimeNanos() - tStart) / 1_000_000.0
+    }
+
+    private fun closeSessionsOnly(nativeCounter: NativeResourceCounter?) {
+        decoderSession?.let {
+            try {
+                it.close()
+                nativeCounter?.sessionsClosed?.incrementAndGet()
+            } catch (_: Throwable) {
+            }
         }
-        try {
-            encoderSession?.close()
-        } catch (_: Throwable) {
+        encoderSession?.let {
+            try {
+                it.close()
+                nativeCounter?.sessionsClosed?.incrementAndGet()
+            } catch (_: Throwable) {
+            }
         }
         decoderSession = null
         encoderSession = null
-        currentBackendLabel = "UNLOADED"
-        (SystemClock.elapsedRealtimeNanos() - tStart) / 1_000_000.0
     }
+
+    override fun isNativeResourceNull(): Boolean = encoderSession == null && decoderSession == null
+
+    override fun verifyHealthAfterError(): Boolean = healthy && isInitialized
 
     private fun ensureAssetCopied(assetPath: String): File {
         val outFile = File(context.filesDir, assetPath)

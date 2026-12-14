@@ -61,7 +61,26 @@ data class BenchmarkRunEntity(
     val contourPerimeterPx: Double,
     val maskAreaRatio: Double,
     // Disk paths relative to filesDir/evidence_store
-    val runRelativeDir: String
+    val runRelativeDir: String,
+    // P0-02 additions (v2 migration)
+    val comparisonMode: String = "STANDARD",
+    val comparisonGroupId: String = "",
+    val detectorRunId: String = "",
+    val detectorStatus: String = "",
+    val roiNormString: String = "",
+    val promptPointString: String = "",
+    val roiGeometryMode: String = "NA",
+    val matrixCategory: String = "",
+    val nativePrivateDirtyPeakMb: Double = 0.0,
+    val totalPrivateDirtyPeakMb: Double = 0.0,
+    val largestComponentRatio: Double = 0.0,
+    val promptContainment: Boolean = false,
+    val contourClosure: Boolean = false,
+    val boundarySmoothness: Double = 0.0,
+    val referenceIou: Double? = null,
+    val referenceDice: Double? = null,
+    val referenceBoundaryF1: Double? = null,
+    val postErrorModelState: String = "HEALTHY"
 )
 
 data class ModelAggregateStats(

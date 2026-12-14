@@ -12,14 +12,15 @@ import com.google.mlkit.vision.objects.ObjectDetection
 import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 /**
  * Offline fish foreground detector & prompt generator.
- * Uses Google ML Kit Object Detection (bundled offline foreground localizer) with
- * deterministic border-contrast saliency fallback when ML Kit returns no candidate or is unavailable in JVM tests.
+ * Explicitly separates FIXED_PROMPT_CONTROL vs AUTO_DETECT_END_TO_END,
+ * and marks any ML Kit failure/empty result explicitly as DETECTOR_FALLBACK.
  */
 class FishDetectorEngine {
 
@@ -30,35 +31,47 @@ class FishDetectorEngine {
         ObjectDetection.getClient(options)
     }
 
-    suspend fun detectOrUseFixedPrompt(
-        bitmap: Bitmap,
+    fun buildFixedControlPrompt(
         fixedManualPointNorm: Pair<Float, Float>? = null,
-        fixedManualRoiNorm: RectF? = null
-    ): DetectorResult = withContext(Dispatchers.Default) {
-        val tDetectStart = SystemClock.elapsedRealtimeNanos()
-
-        if (fixedManualPointNorm != null || fixedManualRoiNorm != null) {
-            val roi = fixedManualRoiNorm ?: buildBoxAroundPoint(
-                fixedManualPointNorm!!.first,
+        fixedManualRoiNorm: RectF? = null,
+        sharedAcrossModels: Boolean = true
+    ): DetectorResult {
+        val tStart = SystemClock.elapsedRealtimeNanos()
+        val roi = fixedManualRoiNorm ?: if (fixedManualPointNorm != null) {
+            buildBoxAroundPoint(
+                fixedManualPointNorm.first,
                 fixedManualPointNorm.second,
                 halfW = 0.34f,
                 halfH = 0.24f
             )
-            val expanded = expandBox(roi, marginFraction = 0.18f)
-            val point = fixedManualPointNorm ?: Pair(roi.centerX(), roi.centerY())
-            val tDetectEnd = SystemClock.elapsedRealtimeNanos()
-            val tPromptEnd = SystemClock.elapsedRealtimeNanos()
-            return@withContext DetectorResult(
-                boundingBoxNorm = roi,
-                expandedRoiNorm = expanded,
-                promptPointNorm = point,
-                confidence = 1.0f,
-                source = PromptSource.FIXED_MANUAL_PROMPT,
-                detectorDurationMs = (tDetectEnd - tDetectStart) / 1_000_000.0,
-                promptGenDurationMs = (tPromptEnd - tDetectEnd) / 1_000_000.0,
-                trackingLabel = "manual_fixed_prompt"
-            )
+        } else {
+            RectF(0.14f, 0.22f, 0.86f, 0.78f)
         }
+        val expanded = expandBox(roi, marginFraction = 0.18f)
+        val point = fixedManualPointNorm ?: Pair(roi.centerX(), roi.centerY())
+        val tEnd = SystemClock.elapsedRealtimeNanos()
+        return DetectorResult(
+            detectorRunId = "det_fixed_${UUID.randomUUID().toString().take(8)}",
+            detectorStatus = "FIXED_CONTROL_ROI",
+            fallbackReason = null,
+            boundingBoxNorm = roi,
+            expandedRoiNorm = expanded,
+            promptPointNorm = point,
+            confidence = 1.0f,
+            source = PromptSource.FIXED_MANUAL_PROMPT,
+            detectorDurationMs = 0.0,
+            promptGenDurationMs = (tEnd - tStart) / 1_000_000.0,
+            trackingLabel = "fixed_control_prompt",
+            sharedAcrossModels = sharedAcrossModels
+        )
+    }
+
+    suspend fun detectAutoOnce(
+        bitmap: Bitmap,
+        sharedAcrossModels: Boolean = false
+    ): DetectorResult = withContext(Dispatchers.Default) {
+        val tDetectStart = SystemClock.elapsedRealtimeNanos()
+        val detRunId = "det_auto_${UUID.randomUUID().toString().take(8)}"
 
         val w = bitmap.width.coerceAtLeast(1)
         val h = bitmap.height.coerceAtLeast(1)
@@ -66,13 +79,14 @@ class FishDetectorEngine {
         var bestBoxNorm: RectF? = null
         var bestConf = 0f
         var source = PromptSource.MLKIT_OBJECT_DETECTOR
-        var label = "foreground_object"
+        var status = "MLKIT_SUCCESS"
+        var fallbackReason: String? = null
+        var label = "mlkit_foreground"
 
         try {
             val inputImage = InputImage.fromBitmap(bitmap, 0)
             val detected = Tasks.await(client.process(inputImage))
             if (detected.isNotEmpty()) {
-                // Prefer the largest prominent object near the frame center (typical catch photo framing)
                 val scored = detected.maxByOrNull { obj ->
                     val b = obj.boundingBox
                     val areaFrac = (b.width().toFloat() * b.height().toFloat()) / (w.toFloat() * h.toFloat())
@@ -91,30 +105,36 @@ class FishDetectorEngine {
                     )
                     bestConf = 0.85f
                     label = scored.labels.firstOrNull()?.text?.takeIf { it.isNotBlank() } ?: "mlkit_foreground"
+                } else {
+                    fallbackReason = "ML Kit returned empty candidates"
                 }
+            } else {
+                fallbackReason = "ML Kit detected 0 objects"
             }
-        } catch (_: Throwable) {
-            // ML Kit unavailable in headless Robolectric or failed to initialize; fall through to contrast saliency
+        } catch (t: Throwable) {
+            fallbackReason = "ML Kit failed: ${t.javaClass.simpleName}: ${t.message}"
         }
 
         if (bestBoxNorm == null) {
-            source = PromptSource.CONTRAST_SALIENCY_FALLBACK
+            source = PromptSource.DETECTOR_FALLBACK
+            status = "DETECTOR_FALLBACK"
             bestBoxNorm = estimateBorderContrastBox(bitmap)
             bestConf = 0.65f
-            label = "contrast_saliency_roi"
+            label = "detector_fallback_contrast_roi"
         }
 
         val tDetectEnd = SystemClock.elapsedRealtimeNanos()
-
         val promptPoint = Pair(
             bestBoxNorm.centerX().coerceIn(0.05f, 0.95f),
             bestBoxNorm.centerY().coerceIn(0.05f, 0.95f)
         )
         val expandedRoi = expandBox(bestBoxNorm, marginFraction = 0.18f)
-
         val tPromptEnd = SystemClock.elapsedRealtimeNanos()
 
         DetectorResult(
+            detectorRunId = detRunId,
+            detectorStatus = status,
+            fallbackReason = fallbackReason,
             boundingBoxNorm = bestBoxNorm,
             expandedRoiNorm = expandedRoi,
             promptPointNorm = promptPoint,
@@ -122,8 +142,21 @@ class FishDetectorEngine {
             source = source,
             detectorDurationMs = (tDetectEnd - tDetectStart) / 1_000_000.0,
             promptGenDurationMs = (tPromptEnd - tDetectEnd) / 1_000_000.0,
-            trackingLabel = label
+            trackingLabel = label,
+            sharedAcrossModels = sharedAcrossModels
         )
+    }
+
+    suspend fun detectOrUseFixedPrompt(
+        bitmap: Bitmap,
+        fixedManualPointNorm: Pair<Float, Float>? = null,
+        fixedManualRoiNorm: RectF? = null
+    ): DetectorResult {
+        return if (fixedManualPointNorm != null || fixedManualRoiNorm != null) {
+            buildFixedControlPrompt(fixedManualPointNorm, fixedManualRoiNorm, sharedAcrossModels = false)
+        } else {
+            detectAutoOnce(bitmap, sharedAcrossModels = false)
+        }
     }
 
     private fun estimateBorderContrastBox(bitmap: Bitmap): RectF {
@@ -131,10 +164,12 @@ class FishDetectorEngine {
         val sh = 96
         val small = Bitmap.createScaledBitmap(bitmap, sw, sh, true)
         val pixels = IntArray(sw * sh)
-        small.getPixels(pixels, 0, sw, 0, 0, sw, sh)
-        if (small != bitmap) small.recycle()
+        try {
+            small.getPixels(pixels, 0, sw, 0, 0, sw, sh)
+        } finally {
+            if (small !== bitmap && !small.isRecycled) small.recycle()
+        }
 
-        // Compute mean border RGB color as background prior
         var br = 0.0
         var bg = 0.0
         var bb = 0.0
@@ -163,7 +198,6 @@ class FishDetectorEngine {
                 val dg = Color.green(c) - bg
                 val db = Color.blue(c) - bb
                 val dist = kotlin.math.sqrt(dr * dr + dg * dg + db * db).toFloat()
-                // Center prior biases toward foreground subject
                 val dx = (x.toFloat() / sw) - 0.5f
                 val dy = (y.toFloat() / sh) - 0.5f
                 val centerWeight = (1.15f - (dx * dx + dy * dy) * 1.4f).coerceIn(0.3f, 1.15f)

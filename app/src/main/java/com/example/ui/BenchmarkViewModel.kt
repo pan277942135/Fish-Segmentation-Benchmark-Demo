@@ -12,12 +12,17 @@ import com.example.R
 import com.example.benchmark.core.BenchmarkOrchestrator
 import com.example.benchmark.core.BenchmarkRunArtifacts
 import com.example.benchmark.core.CandidateModel
+import com.example.benchmark.core.ComparisonProtocol
 import com.example.benchmark.core.ContourPoint
 import com.example.benchmark.core.ImageLoaderHelper
 import com.example.benchmark.core.InferenceBackend
 import com.example.benchmark.core.LoadedImageInput
+import com.example.benchmark.core.MatrixSlotItem
+import com.example.benchmark.core.ReferenceMaskInput
+import com.example.benchmark.core.RoiGeometryMode
 import com.example.benchmark.core.RunStatus
 import com.example.benchmark.core.TelemetryMonitor
+import com.example.benchmark.core.TestImageCategory
 import com.example.benchmark.core.TestMode
 import com.example.contour.ContourEngine
 import com.example.data.BenchmarkDatabase
@@ -41,6 +46,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
+import java.util.UUID
 
 enum class MaskDisplayTab(val label: String) {
     OVERLAY("轮廓叠加"),
@@ -73,21 +80,36 @@ data class BenchmarkUiState(
     val selectedModel: CandidateModel = CandidateModel.MODEL_A_MAGICTOUCH,
     val loadedModel: CandidateModel? = null,
     val testMode: TestMode = TestMode.SINGLE,
+    val comparisonProtocol: ComparisonProtocol = ComparisonProtocol.FIXED_PROMPT_CONTROL,
+    val roiGeometryMode: RoiGeometryMode = RoiGeometryMode.C1_STRETCH,
     val continuousCount: Int = 20,
     val requestedBackend: InferenceBackend = InferenceBackend.CPU,
     val cpuThreads: Int = 4,
-    val fixedManualPromptEnabled: Boolean = false,
-    val manualPointNorm: Pair<Float, Float>? = null,
-    val manualRoiNorm: RectF? = null,
+    val fixedManualPromptEnabled: Boolean = true,
+    val manualPointNorm: Pair<Float, Float>? = Pair(0.50f, 0.50f),
+    val manualRoiNorm: RectF? = RectF(0.14f, 0.22f, 0.86f, 0.78f),
+    val matrixSlots: List<MatrixSlotItem> = defaultMatrixSlots(),
     val isRunning: Boolean = false,
     val progressText: String? = null,
     val activeDisplayTab: MaskDisplayTab = MaskDisplayTab.OVERLAY,
     val activeResult: ActiveDisplayResult? = null,
     val statusBanner: String? = null,
     val showRegistrySheet: Boolean = false,
+    val showMatrixSheet: Boolean = false,
     val showClearConfirmDialog: Boolean = false,
     val isExporting: Boolean = false
-)
+) {
+    companion object {
+        fun defaultMatrixSlots(): List<MatrixSlotItem> {
+            val out = mutableListOf<MatrixSlotItem>()
+            TestImageCategory.entries.forEach { cat ->
+                out.add(MatrixSlotItem(slotId = "${cat.id}_1", category = cat))
+                out.add(MatrixSlotItem(slotId = "${cat.id}_2", category = cat))
+            }
+            return out
+        }
+    }
+}
 
 class BenchmarkViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -128,8 +150,6 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update {
                     it.copy(
                         currentImage = loaded,
-                        manualPointNorm = null,
-                        manualRoiNorm = null,
                         statusBanner = "已加载图片: ${loaded.displayName} (${loaded.width}×${loaded.height})"
                     )
                 }
@@ -162,6 +182,77 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun assignMatrixSlotUri(slotId: String, uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val loaded = imageLoader.loadFromUri(uri)
+                val updated = _uiState.value.matrixSlots.map { slot ->
+                    if (slot.slotId == slotId) {
+                        slot.copy(image = loaded, imageSourceType = "CUSTOM_GALLERY")
+                    } else slot
+                }
+                repository.saveMatrixMetadata(updated)
+                _uiState.update {
+                    it.copy(
+                        matrixSlots = updated,
+                        currentImage = loaded,
+                        statusBanner = "已指派矩阵槽位 $slotId: ${loaded.displayName}"
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(statusBanner = "矩阵选图失败: ${t.message}") }
+            }
+        }
+    }
+
+    fun assignBatchUrisToMatrix(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val loadedList = uris.map { imageLoader.loadFromUri(it) }
+                val curSlots = _uiState.value.matrixSlots.toMutableList()
+                loadedList.forEachIndexed { idx, img ->
+                    if (idx < curSlots.size) {
+                        curSlots[idx] = curSlots[idx].copy(image = img, imageSourceType = "CUSTOM_GALLERY")
+                    }
+                }
+                repository.saveMatrixMetadata(curSlots)
+                _uiState.update {
+                    it.copy(
+                        matrixSlots = curSlots,
+                        currentImage = loadedList.first(),
+                        statusBanner = "已填充 ${minOf(loadedList.size, curSlots.size)} 个测试矩阵槽位"
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(statusBanner = "矩阵批量填充失败: ${t.message}") }
+            }
+        }
+    }
+
+    fun seedSampleMatrixSlots() {
+        viewModelScope.launch {
+            try {
+                val bass = imageLoader.loadFromDrawableRes(R.drawable.img_sample_fish_bass, "sample_bass_deck.jpg")
+                val carp = imageLoader.loadFromDrawableRes(R.drawable.img_sample_fish_carp, "sample_carp_handheld.jpg")
+                val updated = _uiState.value.matrixSlots.mapIndexed { idx, slot ->
+                    val img = if (idx % 2 == 0) bass else carp
+                    slot.copy(image = img, imageSourceType = "BUNDLED_SAMPLE")
+                }
+                repository.saveMatrixMetadata(updated)
+                _uiState.update {
+                    it.copy(
+                        matrixSlots = updated,
+                        currentImage = bass,
+                        statusBanner = "已使用内置示例图填充 10 个矩阵槽位 (标记为 BUNDLED_SAMPLE)"
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(statusBanner = "矩阵示例填充失败: ${t.message}") }
+            }
+        }
+    }
+
     fun loadSampleImage(isCarp: Boolean) {
         viewModelScope.launch {
             try {
@@ -171,8 +262,6 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update {
                     it.copy(
                         currentImage = loaded,
-                        manualPointNorm = null,
-                        manualRoiNorm = null,
                         statusBanner = "已加载内置示例: $label (${loaded.width}×${loaded.height})"
                     )
                 }
@@ -190,6 +279,22 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(testMode = mode) }
     }
 
+    fun selectComparisonProtocol(protocol: ComparisonProtocol) {
+        val isFixed = protocol == ComparisonProtocol.FIXED_PROMPT_CONTROL
+        _uiState.update {
+            it.copy(
+                comparisonProtocol = protocol,
+                fixedManualPromptEnabled = isFixed,
+                manualPointNorm = if (isFixed) it.manualPointNorm ?: Pair(0.50f, 0.50f) else it.manualPointNorm,
+                manualRoiNorm = if (isFixed) it.manualRoiNorm ?: RectF(0.14f, 0.22f, 0.86f, 0.78f) else it.manualRoiNorm
+            )
+        }
+    }
+
+    fun selectRoiGeometryMode(mode: RoiGeometryMode) {
+        _uiState.update { it.copy(roiGeometryMode = mode) }
+    }
+
     fun updateContinuousCount(count: Int) {
         _uiState.update { it.copy(continuousCount = count.coerceIn(3, 30)) }
     }
@@ -203,18 +308,15 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleFixedManualPrompt(enabled: Boolean) {
-        _uiState.update {
-            it.copy(
-                fixedManualPromptEnabled = enabled,
-                manualPointNorm = if (enabled) it.manualPointNorm ?: Pair(0.5f, 0.5f) else null,
-                manualRoiNorm = if (enabled) it.manualRoiNorm else null
-            )
-        }
+        selectComparisonProtocol(
+            if (enabled) ComparisonProtocol.FIXED_PROMPT_CONTROL else ComparisonProtocol.AUTO_DETECT_END_TO_END
+        )
     }
 
     fun setManualPoint(xNorm: Float, yNorm: Float) {
         _uiState.update {
             it.copy(
+                comparisonProtocol = ComparisonProtocol.FIXED_PROMPT_CONTROL,
                 fixedManualPromptEnabled = true,
                 manualPointNorm = Pair(xNorm.coerceIn(0.02f, 0.98f), yNorm.coerceIn(0.02f, 0.98f))
             )
@@ -224,6 +326,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
     fun setManualRoi(roiNorm: RectF?) {
         _uiState.update {
             it.copy(
+                comparisonProtocol = ComparisonProtocol.FIXED_PROMPT_CONTROL,
                 fixedManualPromptEnabled = true,
                 manualRoiNorm = roiNorm,
                 manualPointNorm = if (roiNorm != null) Pair(roiNorm.centerX(), roiNorm.centerY()) else it.manualPointNorm
@@ -237,6 +340,10 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setRegistrySheetVisible(visible: Boolean) {
         _uiState.update { it.copy(showRegistrySheet = visible) }
+    }
+
+    fun setMatrixSheetVisible(visible: Boolean) {
+        _uiState.update { it.copy(showMatrixSheet = visible) }
     }
 
     fun setClearDialogVisible(visible: Boolean) {
@@ -259,7 +366,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     loadedModel = orchestrator.loadedModel(),
-                    statusBanner = "已释放模型资源 (${String.format("%.1f", releaseMs)} ms)"
+                    statusBanner = "已释放模型资源 (${String.format(Locale.US, "%.1f", releaseMs)} ms)"
                 )
             }
         }
@@ -269,80 +376,52 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
         val state = _uiState.value
         if (state.isRunning) return
 
-        val imagesToRun: List<LoadedImageInput> = when (state.testMode) {
-            TestMode.BATCH -> {
-                if (state.batchImages.isNotEmpty()) state.batchImages
-                else listOfNotNull(state.currentImage)
-            }
-            else -> listOfNotNull(state.currentImage)
-        }
-
-        if (imagesToRun.isEmpty()) {
+        val currentImg = state.currentImage
+        val needsImage = state.testMode != TestMode.TEST_MATRIX
+        if (needsImage && currentImg == null) {
             _uiState.update { it.copy(statusBanner = "请先从相册选择鱼获照片或加载示例图") }
             return
         }
 
-        val iterations = when (state.testMode) {
-            TestMode.CONTINUOUS -> state.continuousCount
-            TestMode.BATCH -> imagesToRun.size
-            else -> 1
+        if (state.testMode == TestMode.TEST_MATRIX && state.matrixSlots.none { it.image != null }) {
+            _uiState.update {
+                it.copy(
+                    showMatrixSheet = true,
+                    statusBanner = "测试矩阵尚未配置图片：请先为 5 类场景槽位选图或一键填充示例图"
+                )
+            }
+            return
         }
 
         activeJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isRunning = true,
-                    progressText = if (iterations > 1) "准备执行 1 / $iterations..." else "正在执行 ${state.selectedModel.shortCode} 推理...",
+                    progressText = "准备执行 ${state.testMode.label}...",
                     statusBanner = null
                 )
             }
 
             try {
-                for (idx in 0 until iterations) {
-                    val img = if (state.testMode == TestMode.BATCH) imagesToRun[idx] else imagesToRun.first()
-                    if (iterations > 1) {
-                        _uiState.update {
-                            it.copy(
-                                currentImage = img,
-                                progressText = "${state.selectedModel.shortCode} 运行中: ${idx + 1} / $iterations"
-                            )
-                        }
+                when (state.testMode) {
+                    TestMode.FAIR_ABC_SUITE -> runFairAbcSuite(state, currentImg!!)
+                    TestMode.MEMORY_STABILITY -> runMemoryStabilitySuite(state, currentImg!!)
+                    TestMode.ROI_GEOMETRY_AB -> runRoiGeometryComparison(state, currentImg!!)
+                    TestMode.TEST_MATRIX -> runTestMatrixSuite(state)
+                    TestMode.CONTINUOUS -> runSingleModelSequence(state, List(state.continuousCount) { currentImg!! })
+                    TestMode.BATCH -> {
+                        val imgs = if (state.batchImages.isNotEmpty()) state.batchImages else listOf(currentImg!!)
+                        runSingleModelSequence(state, imgs)
                     }
-
-                    val manualPt = if (state.fixedManualPromptEnabled) state.manualPointNorm else null
-                    val manualRoi = if (state.fixedManualPromptEnabled) state.manualRoiNorm else null
-
-                    val artifacts = orchestrator.executeSingleRun(
-                        image = img,
-                        targetModel = state.selectedModel,
-                        testMode = state.testMode,
-                        requestedBackend = state.requestedBackend,
-                        fixedManualPointNorm = manualPt,
-                        fixedManualRoiNorm = manualRoi,
-                        cpuThreads = state.cpuThreads
-                    )
-
-                    val savedEntity = repository.saveRun(artifacts, img.displayName)
-                    lastSavedRun = savedEntity.runId to savedEntity.runRelativeDir
-                    val readyNs = SystemClock.elapsedRealtimeNanos()
-
-                    _uiState.update { cur ->
-                        cur.copy(
-                            loadedModel = orchestrator.loadedModel(),
-                            activeResult = buildActiveDisplay(artifacts, savedEntity, readyNs)
-                        )
-                    }
+                    else -> runSingleModelSequence(state, listOf(currentImg!!))
                 }
 
                 _uiState.update {
                     it.copy(
                         isRunning = false,
                         progressText = null,
-                        statusBanner = if (iterations > 1) {
-                            "${state.selectedModel.shortCode} 完成 $iterations 次测试并已保存"
-                        } else {
-                            "${state.selectedModel.shortCode} 测试完成并已保存至本地证据库"
-                        }
+                        loadedModel = orchestrator.loadedModel(),
+                        statusBanner = "${state.testMode.label} 完成并已保存至本地证据库"
                     )
                 }
             } catch (_: CancellationException) {
@@ -351,7 +430,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                         isRunning = false,
                         progressText = null,
                         loadedModel = orchestrator.loadedModel(),
-                        statusBanner = "已中止连续/批量测试"
+                        statusBanner = "已中止测试"
                     )
                 }
             } catch (t: Throwable) {
@@ -364,6 +443,207 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
             }
+        }
+    }
+
+    private suspend fun runSingleModelSequence(state: BenchmarkUiState, images: List<LoadedImageInput>) {
+        val total = images.size
+        images.forEachIndexed { idx, img ->
+            _uiState.update {
+                it.copy(
+                    currentImage = img,
+                    progressText = "${state.selectedModel.shortCode} · ${idx + 1}/$total (${state.comparisonProtocol.label})"
+                )
+            }
+            val fixedPt = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) state.manualPointNorm else null
+            val fixedRoi = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) state.manualRoiNorm else null
+            val geom = if (state.selectedModel == CandidateModel.MODEL_C_U2NETP) state.roiGeometryMode else RoiGeometryMode.NA
+            val artifacts = orchestrator.executeSingleRun(
+                image = img,
+                targetModel = state.selectedModel,
+                testMode = state.testMode,
+                requestedBackend = state.requestedBackend,
+                comparisonMode = state.comparisonProtocol.id,
+                fixedManualPointNorm = fixedPt,
+                fixedManualRoiNorm = fixedRoi,
+                roiGeometryMode = geom,
+                cpuThreads = state.cpuThreads
+            )
+            publishArtifact(artifacts, img.displayName)
+        }
+    }
+
+    private suspend fun runFairAbcSuite(state: BenchmarkUiState, img: LoadedImageInput) {
+        val groupId = "fair_${UUID.randomUUID().toString().take(8)}"
+        val sharedDetector = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) {
+            orchestrator.buildFixedControlPrompt(state.manualPointNorm, state.manualRoiNorm, sharedAcrossModels = true)
+        } else {
+            _uiState.update { it.copy(progressText = "执行统一 Detector (1次共享检测)...") }
+            orchestrator.detectAutoShared(img)
+        }
+
+        CandidateModel.entries.forEachIndexed { idx, model ->
+            _uiState.update {
+                it.copy(progressText = "三模型公平连测 (${idx + 1}/3): ${model.shortCode} · ${state.comparisonProtocol.label}")
+            }
+            val geom = if (model == CandidateModel.MODEL_C_U2NETP) state.roiGeometryMode else RoiGeometryMode.NA
+            val artifacts = orchestrator.executeSingleRun(
+                image = img,
+                targetModel = model,
+                testMode = TestMode.COLD,
+                requestedBackend = state.requestedBackend,
+                comparisonMode = state.comparisonProtocol.id,
+                comparisonGroupId = groupId,
+                precomputedDetectorResult = sharedDetector,
+                roiGeometryMode = geom,
+                cpuThreads = state.cpuThreads,
+                forceReleaseAfterRun = true
+            )
+            publishArtifact(artifacts, img.displayName)
+        }
+    }
+
+    private suspend fun runMemoryStabilitySuite(state: BenchmarkUiState, img: LoadedImageInput) {
+        val sessionId = "memstab_${UUID.randomUUID().toString().take(8)}"
+        for (round in 1..3) {
+            orchestrator.runMemoryStabilityRound(
+                stabilitySessionId = sessionId,
+                roundIndex = round,
+                image = img,
+                targetModel = state.selectedModel,
+                requestedBackend = state.requestedBackend,
+                fixedPointNorm = state.manualPointNorm,
+                fixedRoiNorm = state.manualRoiNorm,
+                cpuThreads = state.cpuThreads
+            ) { art, rec ->
+                _uiState.update {
+                    it.copy(
+                        progressText = "3轮内存稳定性 · Round $round/3 · Step ${rec.stepIndex}/12 (${rec.stepType})"
+                    )
+                }
+                val saved = repository.saveRun(art, img.displayName, rec)
+                lastSavedRun = saved.runId to saved.runRelativeDir
+                val readyNs = SystemClock.elapsedRealtimeNanos()
+                _uiState.update { cur ->
+                    cur.copy(
+                        loadedModel = orchestrator.loadedModel(),
+                        activeResult = buildActiveDisplay(art, saved, readyNs)
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun runRoiGeometryComparison(state: BenchmarkUiState, img: LoadedImageInput) {
+        val groupId = "geom_${UUID.randomUUID().toString().take(8)}"
+        val sharedDetector = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) {
+            orchestrator.buildFixedControlPrompt(state.manualPointNorm, state.manualRoiNorm, sharedAcrossModels = true)
+        } else {
+            orchestrator.detectAutoShared(img)
+        }
+        listOf(RoiGeometryMode.C1_STRETCH, RoiGeometryMode.C2_LETTERBOX).forEachIndexed { idx, geom ->
+            _uiState.update {
+                it.copy(progressText = "Model C ROI 几何对照 (${idx + 1}/2): ${geom.label}")
+            }
+            val art = orchestrator.executeSingleRun(
+                image = img,
+                targetModel = CandidateModel.MODEL_C_U2NETP,
+                testMode = TestMode.COLD,
+                requestedBackend = state.requestedBackend,
+                comparisonMode = TestMode.ROI_GEOMETRY_AB.id,
+                comparisonGroupId = groupId,
+                precomputedDetectorResult = sharedDetector,
+                roiGeometryMode = geom,
+                cpuThreads = state.cpuThreads,
+                forceReleaseAfterRun = true
+            )
+            publishArtifact(art, img.displayName)
+        }
+    }
+
+    private suspend fun runTestMatrixSuite(state: BenchmarkUiState) {
+        val activeSlots = state.matrixSlots.filter { it.image != null }
+        repository.saveMatrixMetadata(state.matrixSlots)
+
+        activeSlots.forEachIndexed { sIdx, slot ->
+            val img = slot.image!!
+            val refMask = if (slot.referenceMaskBinary != null) {
+                ReferenceMaskInput(slot.referenceMaskWidth, slot.referenceMaskHeight, slot.referenceMaskBinary)
+            } else null
+
+            // Phase 1: FIXED_PROMPT_CONTROL -> 1x Cold + 2x Warm across A, B, C
+            val fixedGroup = "mtx_fixed_${slot.slotId}_${UUID.randomUUID().toString().take(6)}"
+            val fixedPrompt = orchestrator.buildFixedControlPrompt(
+                pointNorm = slot.controlPointNorm,
+                roiNorm = slot.controlRoiNorm,
+                sharedAcrossModels = true
+            )
+            CandidateModel.entries.forEach { model ->
+                for (rep in 0..2) {
+                    val isCold = rep == 0
+                    val releaseAfter = rep == 2
+                    _uiState.update {
+                        it.copy(
+                            currentImage = img,
+                            progressText = "矩阵 [${sIdx + 1}/${activeSlots.size}] ${slot.category.label} · 固定对照 ${model.shortCode} (${if (isCold) "Cold" else "Warm$rep"})"
+                        )
+                    }
+                    val art = orchestrator.executeSingleRun(
+                        image = img,
+                        targetModel = model,
+                        testMode = if (isCold) TestMode.COLD else TestMode.WARM,
+                        requestedBackend = state.requestedBackend,
+                        comparisonMode = ComparisonProtocol.FIXED_PROMPT_CONTROL.id,
+                        comparisonGroupId = fixedGroup,
+                        precomputedDetectorResult = fixedPrompt,
+                        roiGeometryMode = if (model == CandidateModel.MODEL_C_U2NETP) state.roiGeometryMode else RoiGeometryMode.NA,
+                        matrixCategory = slot.category.id,
+                        referenceMask = refMask,
+                        cpuThreads = state.cpuThreads,
+                        forceReleaseAfterRun = releaseAfter
+                    )
+                    publishArtifact(art, img.displayName)
+                }
+            }
+
+            // Phase 2: AUTO_DETECT_END_TO_END -> 1x Shared Detector reused across A, B, C
+            val autoGroup = "mtx_auto_${slot.slotId}_${UUID.randomUUID().toString().take(6)}"
+            val sharedAuto = orchestrator.detectAutoShared(img)
+            CandidateModel.entries.forEach { model ->
+                _uiState.update {
+                    it.copy(
+                        currentImage = img,
+                        progressText = "矩阵 [${sIdx + 1}/${activeSlots.size}] ${slot.category.label} · 自动检测 ${model.shortCode}"
+                    )
+                }
+                val art = orchestrator.executeSingleRun(
+                    image = img,
+                    targetModel = model,
+                    testMode = TestMode.COLD,
+                    requestedBackend = state.requestedBackend,
+                    comparisonMode = ComparisonProtocol.AUTO_DETECT_END_TO_END.id,
+                    comparisonGroupId = autoGroup,
+                    precomputedDetectorResult = sharedAuto,
+                    roiGeometryMode = if (model == CandidateModel.MODEL_C_U2NETP) state.roiGeometryMode else RoiGeometryMode.NA,
+                    matrixCategory = slot.category.id,
+                    referenceMask = refMask,
+                    cpuThreads = state.cpuThreads,
+                    forceReleaseAfterRun = true
+                )
+                publishArtifact(art, img.displayName)
+            }
+        }
+    }
+
+    private suspend fun publishArtifact(artifacts: BenchmarkRunArtifacts, displayName: String) {
+        val savedEntity = repository.saveRun(artifacts, displayName)
+        lastSavedRun = savedEntity.runId to savedEntity.runRelativeDir
+        val readyNs = SystemClock.elapsedRealtimeNanos()
+        _uiState.update { cur ->
+            cur.copy(
+                loadedModel = orchestrator.loadedModel(),
+                activeResult = buildActiveDisplay(artifacts, savedEntity, readyNs)
+            )
         }
     }
 
@@ -473,7 +753,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update {
                     it.copy(
                         isExporting = false,
-                        statusBanner = "导出成功: ${outcome.runCount} 条记录 / ${outcome.fileCount} 个文件 (含 SHA-256 校验)"
+                        statusBanner = "导出成功: ${outcome.runCount} 条记录 / ${outcome.fileCount} 个文件 (含全量 SHA-256 校验)"
                     )
                 }
             } catch (t: Throwable) {

@@ -38,7 +38,22 @@ enum class TestMode(val id: String, val label: String, val description: String) 
     COLD("cold", "冷模型", "强制先释放当前模型，再重新初始化并推理"),
     WARM("warm", "热模型", "保持模型已初始化状态，执行完整前向推理（不复用旧结果）"),
     CONTINUOUS("continuous", "连续测试 (20次)", "同一照片连续执行 N 次完整推理验证稳定性"),
-    BATCH("batch", "批量多图", "依次对多张选定鱼获照片执行独立推理")
+    BATCH("batch", "批量多图", "依次对多张选定鱼获照片执行独立推理"),
+    FAIR_ABC_SUITE("fair_abc", "三模型公平连测", "同一照片按当前对照协议依次运行 A → B → C"),
+    MEMORY_STABILITY("memory_stability", "3轮内存稳定", "1x冷启动→10x热推理→释放→回落→冷启动×3轮审计"),
+    ROI_GEOMETRY_AB("roi_geometry_ab", "Model C 几何对照", "同一图/ROI 对比 C1 Stretch 与 C2 Letterbox"),
+    TEST_MATRIX("test_matrix", "5类测试矩阵", "按 5 类场景槽位依次运行固定提示与自动检测对照")
+}
+
+enum class ComparisonProtocol(val id: String, val label: String) {
+    FIXED_PROMPT_CONTROL("FIXED_PROMPT_CONTROL", "固定提示对照"),
+    AUTO_DETECT_END_TO_END("AUTO_DETECT_END_TO_END", "端到端自动检测")
+}
+
+enum class RoiGeometryMode(val id: String, val label: String) {
+    NA("NA", "N/A"),
+    C1_STRETCH("C1_STRETCH", "C1 Stretch (直接拉伸)"),
+    C2_LETTERBOX("C2_LETTERBOX", "C2 Letterbox (等比填充)")
 }
 
 enum class InferenceBackend(val id: String, val label: String) {
@@ -50,15 +65,36 @@ enum class InferenceBackend(val id: String, val label: String) {
 enum class RunStatus {
     SUCCESS,
     TIMEOUT,
+    CANCELLED,
     ERROR,
     MODEL_BLOCKED
 }
 
 enum class PromptSource {
     MLKIT_OBJECT_DETECTOR,
-    CONTRAST_SALIENCY_FALLBACK,
+    DETECTOR_FALLBACK,
     FIXED_MANUAL_PROMPT
 }
+
+enum class TestImageCategory(val id: String, val label: String) {
+    HIGH_CONTRAST_CLEAN("high_contrast_clean", "1. 纯色高对比"),
+    COMPLEX_DECK_CLUTTER("complex_deck_clutter", "2. 船板/水桶杂物背景"),
+    HANDHELD_OCCLUSION("handheld_occlusion", "3. 手握鱼身部分遮挡"),
+    LOW_LIGHT_WET_REFLECTION("low_light_wet_reflection", "4. 弱光反光湿滑鱼体"),
+    MULTI_FISH_OR_SLENDER_TAIL("multi_fish_or_slender_tail", "5. 多鱼干扰/细长长尾")
+}
+
+data class MatrixSlotItem(
+    val slotId: String,
+    val category: TestImageCategory,
+    val image: LoadedImageInput? = null,
+    val imageSourceType: String = "UNASSIGNED", // CUSTOM_GALLERY / BUNDLED_SAMPLE / UNASSIGNED
+    val controlRoiNorm: RectF = RectF(0.14f, 0.22f, 0.86f, 0.78f),
+    val controlPointNorm: Pair<Float, Float> = Pair(0.50f, 0.50f),
+    val referenceMaskBinary: BooleanArray? = null,
+    val referenceMaskWidth: Int = 0,
+    val referenceMaskHeight: Int = 0
+)
 
 data class ModelResourceSpec(
     val model: CandidateModel,
@@ -82,6 +118,9 @@ data class ModelResourceSpec(
 )
 
 data class DetectorResult(
+    val detectorRunId: String,
+    val detectorStatus: String, // MLKIT_SUCCESS / DETECTOR_FALLBACK / FIXED_CONTROL_ROI
+    val fallbackReason: String?,
     val boundingBoxNorm: RectF,
     val expandedRoiNorm: RectF,
     val promptPointNorm: Pair<Float, Float>,
@@ -89,7 +128,8 @@ data class DetectorResult(
     val source: PromptSource,
     val detectorDurationMs: Double,
     val promptGenDurationMs: Double,
-    val trackingLabel: String
+    val trackingLabel: String,
+    val sharedAcrossModels: Boolean = false
 )
 
 data class StageTimings(
@@ -118,13 +158,18 @@ data class MemorySample(
     val phase: String,
     val javaHeapUsedMb: Double,
     val nativeHeapAllocatedMb: Double,
+    val nativeHeapSizeMb: Double = 0.0,
     val appPssMb: Double,
+    val appPrivateDirtyMb: Double = 0.0,
+    val nativePrivateDirtyMb: Double = 0.0,
+    val dalvikPrivateDirtyMb: Double = 0.0,
     val systemAvailMb: Double
 )
 
 data class MemoryTelemetry(
     val beforeLoad: MemorySample?,
     val afterLoad: MemorySample?,
+    val beforeInference: MemorySample?,
     val duringInferencePeak: MemorySample?,
     val afterInference: MemorySample?,
     val afterRelease: MemorySample?,
@@ -143,7 +188,83 @@ data class ContourResult(
     val perimeterPx: Double,
     val areaPx: Double,
     val maskAreaRatio: Double,
-    val componentCountBeforeFilter: Int
+    val componentCountBeforeFilter: Int,
+    val boundaryClosed: Boolean = true,
+    val boundarySmoothness: Double = 0.0
+)
+
+data class SegmentationQualityMetrics(
+    val maskAreaRatio: Double,
+    val largestComponentRatio: Double,
+    val promptContainment: Boolean,
+    val promptDistancePx: Double,
+    val contourClosure: Boolean,
+    val boundarySmoothness: Double,
+    val referenceIou: Double? = null,
+    val referenceDice: Double? = null,
+    val referenceBoundaryF1: Double? = null
+)
+
+data class BitmapLifecycleEvent(
+    val runId: String,
+    val modelId: String,
+    val stage: String,
+    val owner: String,
+    val width: Int,
+    val height: Int,
+    val config: String,
+    val recycledBefore: Boolean,
+    val recycledAfter: Boolean,
+    val action: String,
+    val note: String,
+    val timestampOffsetMs: Long
+)
+
+data class NativeResourceAudit(
+    val runId: String,
+    val modelId: String,
+    val backend: String,
+    val sessionOptionsCreated: Int,
+    val sessionOptionsClosed: Int,
+    val sessionsCreated: Int,
+    val sessionsClosed: Int,
+    val inputTensorsCreated: Int,
+    val inputTensorsClosed: Int,
+    val resultObjectsCreated: Int,
+    val resultObjectsClosed: Int,
+    val tempBitmapsCreated: Int,
+    val tempBitmapsRecycled: Int,
+    val doubleRecyclePrevented: Int,
+    val callerBitmapIntact: Boolean,
+    val releaseCalled: Boolean,
+    val releaseSuccess: Boolean,
+    val sessionNullAfterRelease: Boolean,
+    val postErrorHealth: String,
+    val notes: String
+)
+
+data class MemoryStabilityRoundRecord(
+    val stabilitySessionId: String,
+    val modelId: String,
+    val roundIndex: Int,
+    val stepIndex: Int,
+    val stepType: String,
+    val runId: String,
+    val beforeLoadPssMb: Double,
+    val afterLoadPssMb: Double,
+    val beforeInfPssMb: Double,
+    val peakInfPssMb: Double,
+    val afterInfPssMb: Double,
+    val afterReleasePssMb: Double,
+    val beforeLoadNativeMb: Double,
+    val afterLoadNativeMb: Double,
+    val beforeInfNativeMb: Double,
+    val peakInfNativeMb: Double,
+    val afterInfNativeMb: Double,
+    val afterReleaseNativeMb: Double,
+    val privateDirtyPeakMb: Double,
+    val netRetentionPssMb: Double,
+    val netRetentionNativeMb: Double
 )
 
 data class RawSegmentationResult(
@@ -157,6 +278,7 @@ data class RawSegmentationResult(
     val modelInputResolution: String,
     val segmentPreprocessMs: Double,
     val segmentInferenceMs: Double,
+    val roiGeometryMode: RoiGeometryMode = RoiGeometryMode.NA,
     val encoderExecMs: Double? = null,
     val encoderOutputReadMs: Double? = null,
     val decoderExecMs: Double? = null,
@@ -164,19 +286,29 @@ data class RawSegmentationResult(
 )
 
 data class SegmentationRequest(
+    val runId: String,
     val imageBitmap: Bitmap,
     val detectorResult: DetectorResult,
     val backend: InferenceBackend,
-    val cpuThreads: Int = 4
+    val cpuThreads: Int = 4,
+    val roiGeometryMode: RoiGeometryMode = RoiGeometryMode.NA,
+    val bitmapTracker: BitmapLifecycleTracker? = null,
+    val nativeCounter: NativeResourceCounter? = null
 )
 
 interface FishSegmentationModel {
     val model: CandidateModel
     val isInitialized: Boolean
     val activeBackendLabel: String
-    suspend fun initialize(backend: InferenceBackend, cpuThreads: Int = 4): ModelInitOutcome
+    suspend fun initialize(
+        backend: InferenceBackend,
+        cpuThreads: Int = 4,
+        nativeCounter: NativeResourceCounter? = null
+    ): ModelInitOutcome
     suspend fun segment(request: SegmentationRequest): RawSegmentationResult
-    suspend fun release(): Double
+    suspend fun release(nativeCounter: NativeResourceCounter? = null): Double
+    fun isNativeResourceNull(): Boolean = !isInitialized
+    fun verifyHealthAfterError(): Boolean = isInitialized
 }
 
 data class ModelInitOutcome(
@@ -194,13 +326,24 @@ data class LoadedImageInput(
     val sha256: String,
     val width: Int,
     val height: Int,
-    val decodeDurationMs: Double
+    val decodeDurationMs: Double,
+    val imageSourceType: String = "CUSTOM_GALLERY"
+)
+
+data class ReferenceMaskInput(
+    val width: Int,
+    val height: Int,
+    val binaryMask: BooleanArray
 )
 
 data class BenchmarkRunArtifacts(
     val runId: String,
     val model: CandidateModel,
     val testMode: TestMode,
+    val comparisonMode: String,
+    val comparisonGroupId: String,
+    val roiGeometryMode: RoiGeometryMode,
+    val matrixCategory: String,
     val requestedBackend: InferenceBackend,
     val actualBackend: String,
     val fallbackOccurred: Boolean,
@@ -208,6 +351,8 @@ data class BenchmarkRunArtifacts(
     val isFixedManualPrompt: Boolean,
     val status: RunStatus,
     val errorMessage: String?,
+    val fullStacktrace: String?,
+    val postErrorModelState: String,
     val imageSha256: String,
     val imageWidth: Int,
     val imageHeight: Int,
@@ -219,6 +364,9 @@ data class BenchmarkRunArtifacts(
     val timings: StageTimings,
     val memory: MemoryTelemetry,
     val contour: ContourResult?,
+    val qualityMetrics: SegmentationQualityMetrics?,
+    val bitmapEvents: List<BitmapLifecycleEvent>,
+    val nativeAudit: NativeResourceAudit,
     val originalMaskBitmap: Bitmap?,
     val processedMaskBitmap: Bitmap?,
     val overlayBitmap: Bitmap?,

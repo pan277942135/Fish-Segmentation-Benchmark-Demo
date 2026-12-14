@@ -1,9 +1,12 @@
 package com.example.data
 
 import com.example.benchmark.core.BenchmarkRunArtifacts
+import com.example.benchmark.core.MatrixSlotItem
 import com.example.benchmark.core.MemorySample
+import com.example.benchmark.core.MemoryStabilityRoundRecord
 import com.example.evidence.EvidenceDiskStore
 import kotlinx.coroutines.flow.Flow
+import java.util.Locale
 
 class BenchmarkRepository(
     private val dao: BenchmarkDao,
@@ -13,12 +16,20 @@ class BenchmarkRepository(
 
     suspend fun saveRun(
         artifacts: BenchmarkRunArtifacts,
-        imageDisplayName: String
+        imageDisplayName: String,
+        stabilityRecord: MemoryStabilityRoundRecord? = null
     ): BenchmarkRunEntity {
-        val relDir = diskStore.persistRunArtifacts(artifacts)
+        val relDir = diskStore.persistRunArtifacts(artifacts, stabilityRecord)
         val peakJava = artifacts.memory.samples.maxOfOrNull { it.javaHeapUsedMb } ?: 0.0
         val peakNative = artifacts.memory.samples.maxOfOrNull { it.nativeHeapAllocatedMb } ?: 0.0
         val peakPss = artifacts.memory.samples.maxOfOrNull { it.appPssMb } ?: 0.0
+        val peakNativeDirty = artifacts.memory.samples.maxOfOrNull { it.nativePrivateDirtyMb } ?: 0.0
+        val peakTotalDirty = artifacts.memory.samples.maxOfOrNull { it.appPrivateDirtyMb } ?: 0.0
+
+        val b = artifacts.detectorResult.expandedRoiNorm
+        val roiStr = String.format(Locale.US, "%.4f,%.4f,%.4f,%.4f", b.left, b.top, b.right, b.bottom)
+        val pt = artifacts.detectorResult.promptPointNorm
+        val ptStr = String.format(Locale.US, "%.4f,%.4f", pt.first, pt.second)
 
         val entity = BenchmarkRunEntity(
             runId = artifacts.runId,
@@ -73,10 +84,32 @@ class BenchmarkRepository(
             contourAreaPx = artifacts.contour?.areaPx ?: 0.0,
             contourPerimeterPx = artifacts.contour?.perimeterPx ?: 0.0,
             maskAreaRatio = artifacts.contour?.maskAreaRatio ?: 0.0,
-            runRelativeDir = relDir
+            runRelativeDir = relDir,
+            comparisonMode = artifacts.comparisonMode,
+            comparisonGroupId = artifacts.comparisonGroupId,
+            detectorRunId = artifacts.detectorResult.detectorRunId,
+            detectorStatus = artifacts.detectorResult.detectorStatus,
+            roiNormString = roiStr,
+            promptPointString = ptStr,
+            roiGeometryMode = artifacts.roiGeometryMode.id,
+            matrixCategory = artifacts.matrixCategory,
+            nativePrivateDirtyPeakMb = peakNativeDirty,
+            totalPrivateDirtyPeakMb = peakTotalDirty,
+            largestComponentRatio = artifacts.qualityMetrics?.largestComponentRatio ?: 0.0,
+            promptContainment = artifacts.qualityMetrics?.promptContainment ?: false,
+            contourClosure = artifacts.qualityMetrics?.contourClosure ?: false,
+            boundarySmoothness = artifacts.qualityMetrics?.boundarySmoothness ?: 0.0,
+            referenceIou = artifacts.qualityMetrics?.referenceIou,
+            referenceDice = artifacts.qualityMetrics?.referenceDice,
+            referenceBoundaryF1 = artifacts.qualityMetrics?.referenceBoundaryF1,
+            postErrorModelState = artifacts.postErrorModelState
         )
         dao.insertRun(entity)
         return entity
+    }
+
+    suspend fun saveMatrixMetadata(slots: List<MatrixSlotItem>) {
+        diskStore.persistTestMatrixMetadata(slots)
     }
 
     suspend fun recordFirstFrameDrawn(

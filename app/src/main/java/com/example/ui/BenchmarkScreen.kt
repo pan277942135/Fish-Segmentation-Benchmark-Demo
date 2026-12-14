@@ -58,6 +58,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -67,7 +70,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.benchmark.core.CandidateModel
+import com.example.benchmark.core.ComparisonProtocol
 import com.example.benchmark.core.InferenceBackend
+import com.example.benchmark.core.RoiGeometryMode
 import com.example.benchmark.core.TestMode
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -90,6 +95,24 @@ fun BenchmarkScreen(viewModel: BenchmarkViewModel) {
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 30)
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) viewModel.selectBatchImageUris(uris)
+    }
+
+    var pendingMatrixSlotId by remember { mutableStateOf<String?>(null) }
+
+    val pickMatrixSlotPhoto = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        val slotId = pendingMatrixSlotId
+        if (uri != null && slotId != null) {
+            viewModel.assignMatrixSlotUri(slotId, uri)
+        }
+        pendingMatrixSlotId = null
+    }
+
+    val pickMatrixBatchPhotos = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) viewModel.assignBatchUrisToMatrix(uris)
     }
 
     val exportZipLauncher = rememberLauncherForActivityResult(
@@ -411,6 +434,58 @@ fun BenchmarkScreen(viewModel: BenchmarkViewModel) {
                                 }
                             }
 
+                            Text(
+                                text = "对比协议 (Prompt / Detector 分离)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ComparisonProtocol.entries.forEach { proto ->
+                                    FilterChip(
+                                        selected = state.comparisonProtocol == proto,
+                                        onClick = { viewModel.selectComparisonProtocol(proto) },
+                                        label = { Text(proto.label, style = MaterialTheme.typography.labelMedium) },
+                                        modifier = Modifier.testTag("protocol_chip_${proto.id}")
+                                    )
+                                }
+                            }
+
+                            if (state.selectedModel == CandidateModel.MODEL_C_U2NETP || state.testMode == TestMode.FAIR_ABC_SUITE || state.testMode == TestMode.TEST_MATRIX) {
+                                Text(
+                                    text = "Model C ROI 几何预处理",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(RoiGeometryMode.C1_STRETCH, RoiGeometryMode.C2_LETTERBOX).forEach { geom ->
+                                        FilterChip(
+                                            selected = state.roiGeometryMode == geom,
+                                            onClick = { viewModel.selectRoiGeometryMode(geom) },
+                                            label = { Text(geom.label, style = MaterialTheme.typography.labelMedium) },
+                                            modifier = Modifier.testTag("roi_geom_chip_${geom.id}")
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (state.testMode == TestMode.TEST_MATRIX) {
+                                OutlinedButton(
+                                    onClick = { viewModel.setMatrixSheetVisible(true) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("configure_matrix_button")
+                                ) {
+                                    val readyCount = state.matrixSlots.count { it.image != null }
+                                    Text("配置 5 类测试矩阵图片 ($readyCount/${state.matrixSlots.size} 已就绪)")
+                                }
+                            }
+
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -462,9 +537,10 @@ fun BenchmarkScreen(viewModel: BenchmarkViewModel) {
                                     Text(stringResource(R.string.btn_stop_test))
                                 }
                             } else {
+                                    val canStart = state.currentImage != null || state.testMode == TestMode.TEST_MATRIX
                                 Button(
                                     onClick = { viewModel.startBenchmark() },
-                                    enabled = state.currentImage != null,
+                                    enabled = canStart,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(52.dp)
@@ -601,6 +677,25 @@ fun BenchmarkScreen(viewModel: BenchmarkViewModel) {
 
     if (state.showRegistrySheet) {
         ModelRegistryBottomSheet(onDismiss = { viewModel.setRegistrySheetVisible(false) })
+    }
+
+    if (state.showMatrixSheet) {
+        TestMatrixBottomSheet(
+            slots = state.matrixSlots,
+            onPickSlotPhoto = { slotId ->
+                pendingMatrixSlotId = slotId
+                pickMatrixSlotPhoto.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onPickBatchFill = {
+                pickMatrixBatchPhotos.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onSeedSampleSlots = { viewModel.seedSampleMatrixSlots() },
+            onDismiss = { viewModel.setMatrixSheetVisible(false) }
+        )
     }
 
     if (state.showClearConfirmDialog) {

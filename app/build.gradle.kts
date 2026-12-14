@@ -20,6 +20,11 @@ android {
       abiFilters += listOf("arm64-v8a", "x86_64")
     }
 
+    val gitSha = (System.getenv("GITHUB_SHA") ?: "local-workspace").replace("\"", "")
+    val buildTimeUtc = (System.getenv("BUILD_TIME_UTC") ?: "local-dev-build").replace("\"", "")
+    buildConfigField("String", "GIT_COMMIT_SHA", "\"$gitSha\"")
+    buildConfigField("String", "BUILD_TIME_UTC", "\"$buildTimeUtc\"")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

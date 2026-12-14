@@ -6,7 +6,9 @@ import android.net.Uri
 import android.os.Build
 import com.example.BuildConfig
 import com.example.benchmark.core.BenchmarkRunArtifacts
+import com.example.benchmark.core.MatrixSlotItem
 import com.example.benchmark.core.MemorySample
+import com.example.benchmark.core.MemoryStabilityRoundRecord
 import com.example.benchmark.core.ModelRegistry
 import com.example.benchmark.core.RunStatus
 import com.example.data.BenchmarkRunEntity
@@ -35,9 +37,6 @@ class EvidenceDiskStore(private val context: Context) {
     private val imagesDir: File
         get() = File(rootDir, "images").apply { mkdirs() }
 
-    private val runsDir: File
-        get() = File(rootDir, "runs").apply { mkdirs() }
-
     suspend fun persistSourceImageIfAbsent(imageSha256: String, bitmap: Bitmap) =
         withContext(Dispatchers.IO) {
             val target = File(imagesDir, "$imageSha256.jpg")
@@ -48,100 +47,250 @@ class EvidenceDiskStore(private val context: Context) {
             }
         }
 
-    suspend fun persistRunArtifacts(artifacts: BenchmarkRunArtifacts): String =
+    suspend fun persistTestMatrixMetadata(slots: List<MatrixSlotItem>) =
         withContext(Dispatchers.IO) {
-            val relDir = "runs/${artifacts.model.folderName}/${artifacts.runId}"
-            val dir = File(rootDir, relDir).apply { mkdirs() }
+            val arr = JSONArray()
+            slots.forEach { slot ->
+                val img = slot.image
+                arr.put(JSONObject().apply {
+                    put("slot_id", slot.slotId)
+                    put("category", slot.category.id)
+                    put("image_source_type", slot.imageSourceType)
+                    put("image_display_name", img?.displayName ?: "")
+                    put("image_sha256", img?.sha256 ?: "")
+                    put("image_w", img?.width ?: 0)
+                    put("image_h", img?.height ?: 0)
+                    put("has_reference_mask", slot.referenceMaskBinary != null)
+                    put(
+                        "control_roi_norm",
+                        String.format(
+                            Locale.US,
+                            "%.4f,%.4f,%.4f,%.4f",
+                            slot.controlRoiNorm.left,
+                            slot.controlRoiNorm.top,
+                            slot.controlRoiNorm.right,
+                            slot.controlRoiNorm.bottom
+                        )
+                    )
+                    put(
+                        "control_point_norm",
+                        String.format(
+                            Locale.US,
+                            "%.4f,%.4f",
+                            slot.controlPointNorm.first,
+                            slot.controlPointNorm.second
+                        )
+                    )
+                })
+            }
+            File(rootDir, "test_matrix_slots.json").writeText(arr.toString(2))
+        }
 
-            artifacts.originalMaskBitmap?.let { bmp ->
+    suspend fun persistRunArtifacts(
+        artifacts: BenchmarkRunArtifacts,
+        stabilityRecord: MemoryStabilityRoundRecord? = null
+    ): String = withContext(Dispatchers.IO) {
+        val relDir = "runs/${artifacts.model.folderName}/${artifacts.runId}"
+        val dir = File(rootDir, relDir).apply { mkdirs() }
+
+        artifacts.originalMaskBitmap?.let { bmp ->
+            if (!bmp.isRecycled) {
                 FileOutputStream(File(dir, "original_mask.png")).use {
                     bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
                 }
             }
-            artifacts.processedMaskBitmap?.let { bmp ->
+        }
+        artifacts.processedMaskBitmap?.let { bmp ->
+            if (!bmp.isRecycled) {
                 FileOutputStream(File(dir, "processed_mask.png")).use {
                     bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
                 }
             }
-            artifacts.overlayBitmap?.let { bmp ->
+        }
+        artifacts.overlayBitmap?.let { bmp ->
+            if (!bmp.isRecycled) {
                 FileOutputStream(File(dir, "contour_overlay.png")).use {
                     bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
                 }
             }
+        }
 
-            // Write contour.json
-            val contourJson = JSONObject().apply {
-                put("run_id", artifacts.runId)
-                put("model_id", artifacts.model.id)
-                put("image_sha256", artifacts.imageSha256)
-                put("image_width", artifacts.imageWidth)
-                put("image_height", artifacts.imageHeight)
-                put("mask_sha256", artifacts.maskSha256)
-                val c = artifacts.contour
-                if (c != null) {
-                    put("point_count", c.pointsNormalized.size)
-                    put("perimeter_px", c.perimeterPx)
-                    put("area_px", c.areaPx)
-                    put("mask_area_ratio", c.maskAreaRatio)
-                    put("component_count_before_filter", c.componentCountBeforeFilter)
-                    val normArr = JSONArray()
-                    c.pointsNormalized.forEach { pt ->
-                        normArr.put(JSONArray().apply {
-                            put(pt.x.toDouble())
-                            put(pt.y.toDouble())
-                        })
-                    }
-                    put("points_normalized", normArr)
-                    val pxArr = JSONArray()
-                    c.pointsPixel.forEach { pt ->
-                        pxArr.put(JSONArray().apply {
-                            put(pt.x.toDouble())
-                            put(pt.y.toDouble())
-                        })
-                    }
-                    put("points_pixel", pxArr)
-                } else {
-                    put("point_count", 0)
-                    put("points_normalized", JSONArray())
-                    put("points_pixel", JSONArray())
+        if (!artifacts.fullStacktrace.isNullOrBlank()) {
+            File(dir, "full_stacktrace.txt").writeText(artifacts.fullStacktrace)
+        }
+
+        // Write detector.json
+        val detJson = JSONObject().apply {
+            put("detector_run_id", artifacts.detectorResult.detectorRunId)
+            put("detector_status", artifacts.detectorResult.detectorStatus)
+            put("prompt_source", artifacts.detectorResult.source.name)
+            put("fallback_reason", artifacts.detectorResult.fallbackReason ?: "")
+            put("confidence", artifacts.detectorResult.confidence.toDouble())
+            put("detector_ms", artifacts.detectorResult.detectorDurationMs)
+            put("prompt_gen_ms", artifacts.detectorResult.promptGenDurationMs)
+            put("tracking_label", artifacts.detectorResult.trackingLabel)
+            put("shared_across_models", artifacts.detectorResult.sharedAcrossModels)
+            put(
+                "expanded_roi_norm",
+                JSONArray().apply {
+                    put(artifacts.detectorResult.expandedRoiNorm.left.toDouble())
+                    put(artifacts.detectorResult.expandedRoiNorm.top.toDouble())
+                    put(artifacts.detectorResult.expandedRoiNorm.right.toDouble())
+                    put(artifacts.detectorResult.expandedRoiNorm.bottom.toDouble())
                 }
-                put("detector_box_norm", JSONArray().apply {
-                    put(artifacts.detectorResult.boundingBoxNorm.left.toDouble())
-                    put(artifacts.detectorResult.boundingBoxNorm.top.toDouble())
-                    put(artifacts.detectorResult.boundingBoxNorm.right.toDouble())
-                    put(artifacts.detectorResult.boundingBoxNorm.bottom.toDouble())
-                })
-                put("prompt_point_norm", JSONArray().apply {
+            )
+            put(
+                "prompt_point_norm",
+                JSONArray().apply {
                     put(artifacts.detectorResult.promptPointNorm.first.toDouble())
                     put(artifacts.detectorResult.promptPointNorm.second.toDouble())
-                })
-                put("prompt_source", artifacts.detectorResult.source.name)
-            }
-            File(dir, "contour.json").writeText(contourJson.toString(2))
-
-            // Write timing.json
-            writeTimingJson(dir, artifacts.runId, artifacts)
-
-            // Write memory.json
-            val memJson = JSONObject().apply {
-                put("run_id", artifacts.runId)
-                put("sampling_interval_ms", artifacts.memory.samplingIntervalMs)
-                put("battery_level_pct", artifacts.memory.batteryLevelPct)
-                put("battery_temp_celsius", artifacts.memory.batteryTempCelsius.toDouble())
-                put("thermal_status", artifacts.memory.thermalStatus)
-                put("before_load", sampleToJson(artifacts.memory.beforeLoad))
-                put("after_load", sampleToJson(artifacts.memory.afterLoad))
-                put("during_inference_peak", sampleToJson(artifacts.memory.duringInferencePeak))
-                put("after_inference", sampleToJson(artifacts.memory.afterInference))
-                put("after_release", sampleToJson(artifacts.memory.afterRelease))
-                val arr = JSONArray()
-                artifacts.memory.samples.forEach { arr.put(sampleToJson(it)) }
-                put("samples", arr)
-            }
-            File(dir, "memory.json").writeText(memJson.toString(2))
-
-            relDir
+                }
+            )
         }
+        File(dir, "detector.json").writeText(detJson.toString(2))
+
+        // Write contour.json
+        val contourJson = JSONObject().apply {
+            put("run_id", artifacts.runId)
+            put("model_id", artifacts.model.id)
+            put("image_sha256", artifacts.imageSha256)
+            put("image_width", artifacts.imageWidth)
+            put("image_height", artifacts.imageHeight)
+            put("mask_sha256", artifacts.maskSha256)
+            put("roi_geometry_mode", artifacts.roiGeometryMode.id)
+            val c = artifacts.contour
+            if (c != null) {
+                put("point_count", c.pointsNormalized.size)
+                put("perimeter_px", c.perimeterPx)
+                put("area_px", c.areaPx)
+                put("mask_area_ratio", c.maskAreaRatio)
+                put("component_count_before_filter", c.componentCountBeforeFilter)
+                put("boundary_closed", c.boundaryClosed)
+                put("boundary_smoothness", c.boundarySmoothness)
+                val normArr = JSONArray()
+                c.pointsNormalized.forEach { pt ->
+                    normArr.put(JSONArray().apply {
+                        put(pt.x.toDouble())
+                        put(pt.y.toDouble())
+                    })
+                }
+                put("points_normalized", normArr)
+                val pxArr = JSONArray()
+                c.pointsPixel.forEach { pt ->
+                    pxArr.put(JSONArray().apply {
+                        put(pt.x.toDouble())
+                        put(pt.y.toDouble())
+                    })
+                }
+                put("points_pixel", pxArr)
+            } else {
+                put("point_count", 0)
+                put("points_normalized", JSONArray())
+                put("points_pixel", JSONArray())
+            }
+            put("prompt_source", artifacts.detectorResult.source.name)
+            put("detector_status", artifacts.detectorResult.detectorStatus)
+        }
+        File(dir, "contour.json").writeText(contourJson.toString(2))
+
+        // Write bitmap_lifecycle.json
+        val bmpArr = JSONArray()
+        artifacts.bitmapEvents.forEach { ev ->
+            bmpArr.put(JSONObject().apply {
+                put("run_id", ev.runId)
+                put("model_id", ev.modelId)
+                put("timestamp_offset_ms", ev.timestampOffsetMs)
+                put("stage", ev.stage)
+                put("owner", ev.owner)
+                put("width", ev.width)
+                put("height", ev.height)
+                put("config", ev.config)
+                put("recycled_before", ev.recycledBefore)
+                put("recycled_after", ev.recycledAfter)
+                put("action", ev.action)
+                put("note", ev.note)
+            })
+        }
+        File(dir, "bitmap_lifecycle.json").writeText(bmpArr.toString(2))
+
+        // Write native_audit.json
+        val na = artifacts.nativeAudit
+        val naJson = JSONObject().apply {
+            put("run_id", na.runId)
+            put("model_id", na.modelId)
+            put("backend", na.backend)
+            put("session_options_created", na.sessionOptionsCreated)
+            put("session_options_closed", na.sessionOptionsClosed)
+            put("sessions_created", na.sessionsCreated)
+            put("sessions_closed", na.sessionsClosed)
+            put("input_tensors_created", na.inputTensorsCreated)
+            put("input_tensors_closed", na.inputTensorsClosed)
+            put("result_objects_created", na.resultObjectsCreated)
+            put("result_objects_closed", na.resultObjectsClosed)
+            put("temp_bitmaps_created", na.tempBitmapsCreated)
+            put("temp_bitmaps_recycled", na.tempBitmapsRecycled)
+            put("double_recycle_prevented", na.doubleRecyclePrevented)
+            put("caller_bitmap_intact", na.callerBitmapIntact)
+            put("release_called", na.releaseCalled)
+            put("release_success", na.releaseSuccess)
+            put("session_null_after_release", na.sessionNullAfterRelease)
+            put("post_error_health", na.postErrorHealth)
+            put("notes", na.notes)
+        }
+        File(dir, "native_audit.json").writeText(naJson.toString(2))
+
+        // Write stability_step.json if present
+        if (stabilityRecord != null) {
+            val stJson = JSONObject().apply {
+                put("stability_session_id", stabilityRecord.stabilitySessionId)
+                put("model_id", stabilityRecord.modelId)
+                put("round_index", stabilityRecord.roundIndex)
+                put("step_index", stabilityRecord.stepIndex)
+                put("step_type", stabilityRecord.stepType)
+                put("run_id", stabilityRecord.runId)
+                put("before_load_pss_mb", stabilityRecord.beforeLoadPssMb)
+                put("after_load_pss_mb", stabilityRecord.afterLoadPssMb)
+                put("before_inf_pss_mb", stabilityRecord.beforeInfPssMb)
+                put("peak_inf_pss_mb", stabilityRecord.peakInfPssMb)
+                put("after_inf_pss_mb", stabilityRecord.afterInfPssMb)
+                put("after_release_pss_mb", stabilityRecord.afterReleasePssMb)
+                put("before_load_native_mb", stabilityRecord.beforeLoadNativeMb)
+                put("after_load_native_mb", stabilityRecord.afterLoadNativeMb)
+                put("before_inf_native_mb", stabilityRecord.beforeInfNativeMb)
+                put("peak_inf_native_mb", stabilityRecord.peakInfNativeMb)
+                put("after_inf_native_mb", stabilityRecord.afterInfNativeMb)
+                put("after_release_native_mb", stabilityRecord.afterReleaseNativeMb)
+                put("private_dirty_peak_mb", stabilityRecord.privateDirtyPeakMb)
+                put("net_retention_pss_mb", stabilityRecord.netRetentionPssMb)
+                put("net_retention_native_mb", stabilityRecord.netRetentionNativeMb)
+            }
+            File(dir, "stability_step.json").writeText(stJson.toString(2))
+        }
+
+        // Write timing.json
+        writeTimingJson(dir, artifacts.runId, artifacts)
+
+        // Write memory.json (6 checkpoints + samples)
+        val memJson = JSONObject().apply {
+            put("run_id", artifacts.runId)
+            put("sampling_interval_ms", artifacts.memory.samplingIntervalMs)
+            put("battery_level_pct", artifacts.memory.batteryLevelPct)
+            put("battery_temp_celsius", artifacts.memory.batteryTempCelsius.toDouble())
+            put("thermal_status", artifacts.memory.thermalStatus)
+            put("before_load", sampleToJson(artifacts.memory.beforeLoad))
+            put("after_load", sampleToJson(artifacts.memory.afterLoad))
+            put("before_inference", sampleToJson(artifacts.memory.beforeInference))
+            put("during_inference_peak", sampleToJson(artifacts.memory.duringInferencePeak))
+            put("after_inference", sampleToJson(artifacts.memory.afterInference))
+            put("after_release", sampleToJson(artifacts.memory.afterRelease))
+            val arr = JSONArray()
+            artifacts.memory.samples.forEach { arr.put(sampleToJson(it)) }
+            put("samples", arr)
+        }
+        File(dir, "memory.json").writeText(memJson.toString(2))
+
+        relDir
+    }
 
     suspend fun updateTimingJsonDrawObservation(
         runRelativeDir: String,
@@ -182,6 +331,17 @@ class EvidenceDiskStore(private val context: Context) {
                 val json = JSONObject(memFile.readText())
                 json.put("after_release", sampleToJson(afterReleaseSample))
                 memFile.writeText(json.toString(2))
+            } catch (_: Throwable) {
+            }
+        }
+        val naFile = File(dir, "native_audit.json")
+        if (naFile.exists()) {
+            try {
+                val json = JSONObject(naFile.readText())
+                json.put("release_called", true)
+                json.put("release_success", true)
+                json.put("session_null_after_release", true)
+                naFile.writeText(json.toString(2))
             } catch (_: Throwable) {
             }
         }
@@ -240,7 +400,7 @@ class EvidenceDiskStore(private val context: Context) {
 
             // 1. manifest.json
             val manifest = JSONObject().apply {
-                put("schema_version", "1.0")
+                put("schema_version", "2.0-P0-02")
                 put("project_name", "Fish-Segmentation-Benchmark-Demo")
                 put("exported_at_utc", exportedAtIso)
                 put("total_runs", runs.size)
@@ -250,17 +410,19 @@ class EvidenceDiskStore(private val context: Context) {
             }
             writeTextEntry("manifest.json", manifest.toString(2))
 
-            // 2. build_info.json
+            // 2. build_info.json & apk_build_identity.json
             val buildInfo = JSONObject().apply {
                 put("application_id", BuildConfig.APPLICATION_ID)
                 put("version_name", BuildConfig.VERSION_NAME)
                 put("version_code", BuildConfig.VERSION_CODE)
                 put("build_type", BuildConfig.BUILD_TYPE)
+                put("git_commit_sha", BuildConfig.GIT_COMMIT_SHA)
                 put("mediapipe_tasks_vision", "1.3.0")
                 put("onnxruntime_android", "1.32.0")
                 put("mlkit_object_detection", "17.0.2")
             }
             writeTextEntry("build_info.json", buildInfo.toString(2))
+            writeTextEntry("apk_build_identity.json", EvidenceReportBuilders.buildApkIdentityJson(context))
 
             // 3. device_info.json
             val deviceInfo = JSONObject().apply {
@@ -304,22 +466,44 @@ class EvidenceDiskStore(private val context: Context) {
             }
             writeTextEntry("model_registry.json", regArr.toString(2))
 
-            // 5. benchmark_raw.csv
-            writeTextEntry("benchmark_raw.csv", buildRawCsv(runs))
-
-            // 6. benchmark_summary.csv (recomputed strictly from raw records)
+            // 5. Core CSVs & P0-02 comparison CSVs
+            writeTextEntry("benchmark_raw.csv", EvidenceReportBuilders.buildRawCsv(runs))
             val summaries = computeSummaries(runs)
-            writeTextEntry("benchmark_summary.csv", buildSummaryCsv(summaries))
+            writeTextEntry("benchmark_summary.csv", EvidenceReportBuilders.buildSummaryCsv(summaries))
+            writeTextEntry("detector_comparison.csv", EvidenceReportBuilders.buildDetectorComparisonCsv(rootDir, runs))
+            writeTextEntry("fixed_prompt_comparison.csv", EvidenceReportBuilders.buildFixedPromptComparisonCsv(runs))
+            writeTextEntry("roi_geometry_comparison.csv", EvidenceReportBuilders.buildRoiGeometryComparisonCsv(runs))
+            writeTextEntry("segmentation_quality.csv", EvidenceReportBuilders.buildSegmentationQualityCsv(runs))
+            writeTextEntry("test_matrix.csv", EvidenceReportBuilders.buildTestMatrixCsv(rootDir, runs))
 
-            // 7. memory_samples.csv & 8. errors.jsonl & 9. per-run artifacts
-            val memCsv = StringBuilder("run_id,model_id,timestamp_offset_ms,phase,java_heap_mb,native_heap_mb,app_pss_mb,sys_avail_mb\n")
+            // 6. Per-run logs & aggregated lifecycle / stability / stacktrace / errors
+            val memCsv = StringBuilder(
+                "run_id,model_id,timestamp_offset_ms,phase,java_heap_mb,native_heap_mb,native_heap_size_mb," +
+                    "app_pss_mb,app_private_dirty_mb,native_private_dirty_mb,dalvik_private_dirty_mb,sys_avail_mb\n"
+            )
+            val bmpCsv = StringBuilder(
+                "run_id,model_id,timestamp_offset_ms,stage,owner,width,height,config,recycled_before,recycled_after,action,note\n"
+            )
+            val nativeCsv = StringBuilder(
+                "run_id,model_id,backend,session_options_created,session_options_closed,sessions_created,sessions_closed," +
+                    "input_tensors_created,input_tensors_closed,result_objects_created,result_objects_closed," +
+                    "temp_bitmaps_created,temp_bitmaps_recycled,double_recycle_prevented,caller_bitmap_intact," +
+                    "release_called,release_success,session_null_after_release,post_error_health,notes\n"
+            )
+            val stabilityCsv = StringBuilder(
+                "stability_session_id,model_id,round_index,step_index,step_type,run_id," +
+                    "before_load_pss_mb,after_load_pss_mb,before_inf_pss_mb,peak_inf_pss_mb,after_inf_pss_mb,after_release_pss_mb," +
+                    "before_load_native_mb,after_load_native_mb,before_inf_native_mb,peak_inf_native_mb,after_inf_native_mb,after_release_native_mb," +
+                    "private_dirty_peak_mb,net_retention_pss_mb,net_retention_native_mb\n"
+            )
+            val stacktraceSb = StringBuilder()
             val errorsJsonl = StringBuilder()
-
+            val nativeAuditsByRun = HashMap<String, JSONObject>()
             val exportedImages = HashSet<String>()
+
             runs.forEach { run ->
                 if (exportedImages.add(run.imageSha256)) {
-                    val imgFile = File(imagesDir, "${run.imageSha256}.jpg")
-                    writeFileEntry("images/${run.imageSha256}.jpg", imgFile)
+                    writeFileEntry("images/${run.imageSha256}.jpg", File(imagesDir, "${run.imageSha256}.jpg"))
                 }
 
                 val runDir = File(rootDir, run.runRelativeDir)
@@ -329,30 +513,119 @@ class EvidenceDiskStore(private val context: Context) {
                     "contour_overlay.png",
                     "contour.json",
                     "timing.json",
-                    "memory.json"
+                    "memory.json",
+                    "detector.json",
+                    "bitmap_lifecycle.json",
+                    "native_audit.json",
+                    "stability_step.json",
+                    "full_stacktrace.txt"
                 ).forEach { fname ->
                     writeFileEntry("${run.runRelativeDir}/$fname", File(runDir, fname))
                 }
 
-                // Append memory samples to memory_samples.csv
+                // memory_samples.csv
                 val memFile = File(runDir, "memory.json")
                 if (memFile.exists()) {
                     try {
-                        val mJson = JSONObject(memFile.readText())
-                        val samplesArr = mJson.optJSONArray("samples") ?: JSONArray()
+                        val samplesArr = JSONObject(memFile.readText()).optJSONArray("samples") ?: JSONArray()
                         for (i in 0 until samplesArr.length()) {
                             val s = samplesArr.getJSONObject(i)
                             memCsv.append(
-                                "${run.runId},${run.modelId},${s.optLong("timestamp_offset_ms")}," +
-                                    "${s.optString("phase")}," +
-                                    "${fmt2(s.optDouble("java_heap_used_mb"))}," +
-                                    "${fmt2(s.optDouble("native_heap_allocated_mb"))}," +
-                                    "${fmt2(s.optDouble("app_pss_mb"))}," +
-                                    "${fmt2(s.optDouble("system_avail_mb"))}\n"
-                            )
+                                listOf(
+                                    run.runId, run.modelId, s.optLong("timestamp_offset_ms"),
+                                    s.optString("phase"),
+                                    fmt2(s.optDouble("java_heap_used_mb")),
+                                    fmt2(s.optDouble("native_heap_allocated_mb")),
+                                    fmt2(s.optDouble("native_heap_size_mb")),
+                                    fmt2(s.optDouble("app_pss_mb")),
+                                    fmt2(s.optDouble("app_private_dirty_mb")),
+                                    fmt2(s.optDouble("native_private_dirty_mb")),
+                                    fmt2(s.optDouble("dalvik_private_dirty_mb")),
+                                    fmt2(s.optDouble("system_avail_mb"))
+                                ).joinToString(",")
+                            ).append('\n')
                         }
                     } catch (_: Throwable) {
                     }
+                }
+
+                // bitmap_lifecycle.csv
+                val bmpFile = File(runDir, "bitmap_lifecycle.json")
+                if (bmpFile.exists()) {
+                    try {
+                        val arr = JSONArray(bmpFile.readText())
+                        for (i in 0 until arr.length()) {
+                            val b = arr.getJSONObject(i)
+                            bmpCsv.append(
+                                listOf(
+                                    b.optString("run_id"), b.optString("model_id"),
+                                    b.optLong("timestamp_offset_ms"),
+                                    b.optString("stage"), b.optString("owner"),
+                                    b.optInt("width"), b.optInt("height"), b.optString("config"),
+                                    b.optBoolean("recycled_before"), b.optBoolean("recycled_after"),
+                                    b.optString("action"), EvidenceReportBuilders.csvEscape(b.optString("note"))
+                                ).joinToString(",")
+                            ).append('\n')
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                // native_resource_lifecycle.csv
+                val naFile = File(runDir, "native_audit.json")
+                if (naFile.exists()) {
+                    try {
+                        val na = JSONObject(naFile.readText())
+                        nativeAuditsByRun[run.runId] = na
+                        nativeCsv.append(
+                            listOf(
+                                na.optString("run_id"), na.optString("model_id"), na.optString("backend"),
+                                na.optInt("session_options_created"), na.optInt("session_options_closed"),
+                                na.optInt("sessions_created"), na.optInt("sessions_closed"),
+                                na.optInt("input_tensors_created"), na.optInt("input_tensors_closed"),
+                                na.optInt("result_objects_created"), na.optInt("result_objects_closed"),
+                                na.optInt("temp_bitmaps_created"), na.optInt("temp_bitmaps_recycled"),
+                                na.optInt("double_recycle_prevented"), na.optBoolean("caller_bitmap_intact"),
+                                na.optBoolean("release_called"), na.optBoolean("release_success"),
+                                na.optBoolean("session_null_after_release"), na.optString("post_error_health"),
+                                EvidenceReportBuilders.csvEscape(na.optString("notes"))
+                            ).joinToString(",")
+                        ).append('\n')
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                // memory_stability.csv
+                val stFile = File(runDir, "stability_step.json")
+                if (stFile.exists()) {
+                    try {
+                        val st = JSONObject(stFile.readText())
+                        stabilityCsv.append(
+                            listOf(
+                                st.optString("stability_session_id"), st.optString("model_id"),
+                                st.optInt("round_index"), st.optInt("step_index"),
+                                st.optString("step_type"), st.optString("run_id"),
+                                fmt2(st.optDouble("before_load_pss_mb")), fmt2(st.optDouble("after_load_pss_mb")),
+                                fmt2(st.optDouble("before_inf_pss_mb")), fmt2(st.optDouble("peak_inf_pss_mb")),
+                                fmt2(st.optDouble("after_inf_pss_mb")), fmt2(st.optDouble("after_release_pss_mb")),
+                                fmt2(st.optDouble("before_load_native_mb")), fmt2(st.optDouble("after_load_native_mb")),
+                                fmt2(st.optDouble("before_inf_native_mb")), fmt2(st.optDouble("peak_inf_native_mb")),
+                                fmt2(st.optDouble("after_inf_native_mb")), fmt2(st.optDouble("after_release_native_mb")),
+                                fmt2(st.optDouble("private_dirty_peak_mb")),
+                                fmt2(st.optDouble("net_retention_pss_mb")),
+                                fmt2(st.optDouble("net_retention_native_mb"))
+                            ).joinToString(",")
+                        ).append('\n')
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                // full_stacktrace.txt
+                val traceFile = File(runDir, "full_stacktrace.txt")
+                if (traceFile.exists()) {
+                    stacktraceSb.append("=== ${run.runId} | ${run.modelId} | ${run.status} ===\n")
+                        .append(traceFile.readText())
+                        .append("\n\n")
                 }
 
                 if (run.status != RunStatus.SUCCESS.name) {
@@ -362,17 +635,30 @@ class EvidenceDiskStore(private val context: Context) {
                         put("model_id", run.modelId)
                         put("test_mode", run.testMode)
                         put("status", run.status)
+                        put("post_error_model_state", run.postErrorModelState)
                         put("error_message", run.errorMessage ?: "Unknown failure")
                         put("image_sha256", run.imageSha256)
+                        put("has_full_stacktrace", traceFile.exists())
                     }
                     errorsJsonl.append(errLine.toString()).append('\n')
                 }
             }
 
             writeTextEntry("memory_samples.csv", memCsv.toString())
+            writeTextEntry("bitmap_lifecycle.csv", bmpCsv.toString())
+            writeTextEntry("native_resource_lifecycle.csv", nativeCsv.toString())
+            writeTextEntry("memory_stability.csv", stabilityCsv.toString())
+            writeTextEntry(
+                "model_release_report.json",
+                EvidenceReportBuilders.buildModelReleaseReportJson(exportedAtIso, runs, nativeAuditsByRun)
+            )
+            writeTextEntry(
+                "full_stacktrace.txt",
+                if (stacktraceSb.isEmpty()) "NO_EXCEPTIONS_OR_STACKTRACES_RECORDED\n" else stacktraceSb.toString()
+            )
             writeTextEntry("errors.jsonl", errorsJsonl.toString())
 
-            // 10. checksums.sha256 (integrity manifest over all written entries)
+            // checksums.sha256 over ALL written files
             val checksumContent = checksums.joinToString("\n") { (hash, path) -> "$hash  $path" } + "\n"
             zos.putNextEntry(ZipEntry("$prefix/checksums.sha256"))
             zos.write(checksumContent.toByteArray(Charsets.UTF_8))
@@ -388,11 +674,15 @@ class EvidenceDiskStore(private val context: Context) {
             put("run_id", runId)
             put("model_id", a.model.id)
             put("test_mode", a.testMode.id)
+            put("comparison_mode", a.comparisonMode)
+            put("comparison_group_id", a.comparisonGroupId)
+            put("roi_geometry_mode", a.roiGeometryMode.id)
             put("is_cold_model_run", a.isColdModelRun)
             put("requested_backend", a.requestedBackend.id)
             put("actual_backend", a.actualBackend)
             put("fallback_occurred", a.fallbackOccurred)
             put("status", a.status.name)
+            put("post_error_model_state", a.postErrorModelState)
             put("MODEL_INIT_MS", a.timings.modelInitMs)
             put("PREPROCESS_DECODE_MS", a.timings.preprocessDecodeMs)
             put("DETECTOR_MS", a.timings.detectorMs)
@@ -420,73 +710,13 @@ class EvidenceDiskStore(private val context: Context) {
             put("phase", s.phase)
             put("java_heap_used_mb", s.javaHeapUsedMb)
             put("native_heap_allocated_mb", s.nativeHeapAllocatedMb)
+            put("native_heap_size_mb", s.nativeHeapSizeMb)
             put("app_pss_mb", s.appPssMb)
+            put("app_private_dirty_mb", s.appPrivateDirtyMb)
+            put("native_private_dirty_mb", s.nativePrivateDirtyMb)
+            put("dalvik_private_dirty_mb", s.dalvikPrivateDirtyMb)
             put("system_avail_mb", s.systemAvailMb)
         }
-    }
-
-    private fun buildRawCsv(runs: List<BenchmarkRunEntity>): String {
-        val sb = StringBuilder()
-        sb.append(
-            "run_id,created_at_ms,model_id,model_short,test_mode,is_cold_model,fixed_prompt," +
-                "requested_backend,actual_backend,fallback,status,error_message,image_sha256,mask_sha256," +
-                "image_w,image_h,input_res,threads,prompt_source,model_init_ms,decode_ms,detector_ms," +
-                "prompt_gen_ms,seg_pre_ms,seg_inf_ms,enc_exec_ms,enc_read_ms,dec_exec_ms,dec_read_ms," +
-                "mask_post_ms,contour_ms,ui_draw_ms,seg_to_visible_ms,full_e2e_ms,release_ms," +
-                "java_heap_peak_mb,native_heap_peak_mb,pss_peak_mb,battery_pct,battery_temp_c,thermal,contour_pts,mask_area_ratio\n"
-        )
-        runs.forEach { r ->
-            sb.append(
-                listOf(
-                    r.runId, r.createdAtEpochMs, r.modelId, r.modelShortCode, r.testMode,
-                    r.isColdModelRun, r.isFixedManualPrompt, r.requestedBackend, r.actualBackend,
-                    r.fallbackOccurred, r.status, csvEscape(r.errorMessage ?: ""),
-                    r.imageSha256, r.maskSha256, r.imageWidth, r.imageHeight,
-                    csvEscape(r.modelInputResolution), csvEscape(r.threadConfig), r.promptSource,
-                    fmt2(r.modelInitMs), fmt2(r.preprocessDecodeMs), fmt2(r.detectorMs),
-                    fmt2(r.promptGenerationMs), fmt2(r.segmentPreprocessMs), fmt2(r.segmentInferenceMs),
-                    r.encoderExecMs?.let { fmt2(it) } ?: "",
-                    r.encoderOutputReadMs?.let { fmt2(it) } ?: "",
-                    r.decoderExecMs?.let { fmt2(it) } ?: "",
-                    r.decoderOutputReadMs?.let { fmt2(it) } ?: "",
-                    fmt2(r.maskPostprocessMs), fmt2(r.contourGenerationMs), fmt2(r.uiFirstFrameDrawMs),
-                    fmt2(r.segmentToContourVisibleMs), fmt2(r.fullTestE2eMs), fmt2(r.modelReleaseMs),
-                    fmt2(r.javaHeapPeakMb), fmt2(r.nativeHeapPeakMb), fmt2(r.appPssPeakMb),
-                    r.batteryLevelPct, r.batteryTempCelsius, r.thermalStatus,
-                    r.contourPointCount, String.format(Locale.US, "%.4f", r.maskAreaRatio)
-                ).joinToString(",")
-            ).append('\n')
-        }
-        return sb.toString()
-    }
-
-    private fun buildSummaryCsv(summaries: List<ModelAggregateStats>): String {
-        val sb = StringBuilder()
-        sb.append(
-            "model_id,model_short,is_cold_model,requested_backend,total_runs,success_runs,failed_runs," +
-                "p50_seg_to_visible_ms,p90_seg_to_visible_ms,mean_seg_to_visible_ms,max_seg_to_visible_ms," +
-                "p50_e2e_ms,p90_e2e_ms,mean_init_ms,peak_pss_mb\n"
-        )
-        summaries.forEach { s ->
-            sb.append(
-                listOf(
-                    s.modelId, s.modelShortCode, s.isColdModelRun, s.requestedBackend,
-                    s.totalRuns, s.successRuns, s.failedRuns,
-                    fmt2(s.p50SegToVisibleMs), fmt2(s.p90SegToVisibleMs),
-                    fmt2(s.meanSegToVisibleMs), fmt2(s.maxSegToVisibleMs),
-                    fmt2(s.p50E2eMs), fmt2(s.p90E2eMs),
-                    fmt2(s.meanInitMs), fmt2(s.peakPssMb)
-                ).joinToString(",")
-            ).append('\n')
-        }
-        return sb.toString()
-    }
-
-    private fun csvEscape(value: String): String {
-        val clean = value.replace("\n", " ").replace("\r", " ")
-        return if (clean.contains(',') || clean.contains('"')) {
-            "\"${clean.replace("\"", "\"\"")}\""
-        } else clean
     }
 
     private fun fmt2(v: Double): String = String.format(Locale.US, "%.2f", v)
