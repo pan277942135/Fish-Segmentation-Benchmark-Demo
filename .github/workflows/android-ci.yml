@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-test:
@@ -19,11 +19,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Accept Android SDK licenses
         run: |
@@ -38,6 +38,17 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Verify JDK 21 and Gradle JVM environment
+        run: |
+          java -version
+          javac -version
+          echo "JAVA_HOME=$JAVA_HOME"
+          ./gradlew --version
+          ./gradlew --version | grep -E "Launcher JVM:.*21\." || (echo "ERROR: Gradle is not running on JDK 21!" && exit 1)
+
       - name: Generate CI debug keystore
         run: |
           if [ ! -f debug.keystore ]; then
@@ -50,45 +61,125 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Make gradlew executable
-        run: chmod +x gradlew
+      - name: Run full unit and Robolectric API 36 tests (no cache)
+        run: ./gradlew :app:testDebugUnitTest --no-build-cache --rerun-tasks --stacktrace
 
-      - name: Run unit and Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+      - name: Summarize and verify XML test results
+        if: always()
+        run: |
+          python3 - << 'EOF'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          if not files:
+              print("ERROR: No test XML reports found!")
+              sys.exit(1)
+          total = failures = errors = skipped = 0
+          for f in files:
+              root = ET.parse(f).getroot()
+              t = int(root.attrib.get("tests", 0))
+              fl = int(root.attrib.get("failures", 0))
+              er = int(root.attrib.get("errors", 0))
+              sk = int(root.attrib.get("skipped", 0))
+              total += t; failures += fl; errors += er; skipped += sk
+              print(f"Suite {root.attrib.get('name')}: tests={t}, failures={fl}, errors={er}, skipped={sk}")
+          passed = total - failures - errors - skipped
+          print(f"TOTAL_SUMMARY: total={total}, passed={passed}, failures={failures}, errors={errors}, skipped={skipped}")
+          if total == 0 or failures > 0 or errors > 0 or skipped > 0:
+              sys.exit(1)
+          EOF
 
       - name: Build Debug APK (arm64-v8a + x86_64)
         run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Package APK and SHA-256 checksum
+      - name: Verify APK metadata, ABIs, and 4 model SHA-256 digests
         run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/FishSegBench-debug.apk
+          cp "$APK" dist/FishSegBench-debug.apk
           (cd dist && sha256sum FishSegBench-debug.apk > FishSegBench-debug.apk.sha256)
+
+          AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 -type f | sort -V | tail -n 1)
+          BADGING=$("$AAPT2" dump badging dist/FishSegBench-debug.apk)
+          echo "$BADGING" | head -n 10
+
+          echo "$BADGING" | grep -q "name='com.aistudio.fishsegbench.kpwmqr'" || (echo "Application ID mismatch" && exit 1)
+          echo "$BADGING" | grep -q "sdkVersion:'28'" || (echo "minSdk != 28" && exit 1)
+          echo "$BADGING" | grep -q "targetSdkVersion:'36'" || (echo "targetSdk != 36" && exit 1)
+
+          unzip -l dist/FishSegBench-debug.apk | grep -q "lib/arm64-v8a/" || (echo "Missing arm64-v8a" && exit 1)
+          unzip -l dist/FishSegBench-debug.apk | grep -q "lib/x86_64/" || (echo "Missing x86_64" && exit 1)
+
+          python3 - << 'EOF'
+          import hashlib, sys, zipfile
+
+          expected = {
+              "assets/models/magic_touch_v2_int8.task": "38431bc66b883404e8397f74c3579404315b9b52b04a46c6346fe906a7309b03",
+              "assets/models/edge_sam_3x_encoder.onnx": "719a498cf5b3fe9be9f01ee513e13d3915f9028aa4f23dfd30eaaa0a17143159",
+              "assets/models/edge_sam_3x_decoder.onnx": "83a2174d54571596913dcb7455d021e713623c3dca30a31c8c41ab98c9fb0863",
+              "assets/models/u2netp.onnx": "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
+          }
+
+          lines = ["FishSegBench-debug.apk Model Assets Verification", "=" * 52]
+          with zipfile.ZipFile("dist/FishSegBench-debug.apk", "r") as zf:
+              for path, exp_sha in expected.items():
+                  if path not in zf.namelist():
+                      print(f"ERROR: Missing {path} in APK!")
+                      sys.exit(1)
+                  data = zf.read(path)
+                  actual_sha = hashlib.sha256(data).hexdigest()
+                  status = "MATCH" if actual_sha == exp_sha else "MISMATCH"
+                  line = f"{path} | bytes={len(data)} | sha256={actual_sha} | {status}"
+                  print(line)
+                  lines.append(line)
+                  if status != "MATCH":
+                      sys.exit(1)
+
+          with open("dist/model-assets-verification.txt", "w") as out:
+              out.write("\n".join(lines) + "\n")
+          EOF
+
           cat dist/FishSegBench-debug.apk.sha256
           ls -lh dist/
 
-      - name: Upload APK artifact
+      - name: Upload APK artifact (30 days)
         uses: actions/upload-artifact@v4
         with:
           name: FishSegBench-debug-apk
           path: |
             dist/FishSegBench-debug.apk
             dist/FishSegBench-debug.apk.sha256
+            dist/model-assets-verification.txt
           retention-days: 30
 
-      - name: Upload unit test report
+      - name: Upload unit test report HTML & XML (14 days)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-report
-          path: app/build/reports/tests/testDebugUnitTest/
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
           retention-days: 14
 
-      - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: FishSegBench-debug-apk
+          path: dist
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/FishSegBench-debug.apk
             dist/FishSegBench-debug.apk.sha256
+            dist/model-assets-verification.txt
           generate_release_notes: true
