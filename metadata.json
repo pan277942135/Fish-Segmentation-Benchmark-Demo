@@ -1,0 +1,6 @@
+{
+  "name": "FishSeg Bench",
+  "description": "Offline Android benchmark evaluating MediaPipe MagicTouch V2, EdgeSAM, and U2-NetP on real fish photos with stage-level timing, memory telemetry, closed contours, and Evidence ZIP export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

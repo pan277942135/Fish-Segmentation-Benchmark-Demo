@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">FishSeg Bench</string>
+    <string name="app_subtitle">轻量级鱼体分割真机基准测试平台 · 完全离线</string>
+    <string name="btn_pick_photo">相册选图</string>
+    <string name="btn_pick_batch">批量选图</string>
+    <string name="btn_sample_bass">示例1: 鲈鱼</string>
+    <string name="btn_sample_carp">示例2: 鲤鱼</string>
+    <string name="section_image_preview">1. 原始图片与提示点</string>
+    <string name="section_model_select">2. 候选模型单选 (独立加载/释放)</string>
+    <string name="section_test_mode">3. 测试模式与后端配置</string>
+    <string name="btn_start_test">开始测试</string>
+    <string name="btn_stop_test">停止批量/连续测试</string>
+    <string name="btn_release_model">释放当前模型</string>
+    <string name="section_contour_result">4. 真实鱼体 Mask 与闭合轮廓</string>
+    <string name="section_telemetry">5. 实时阶段耗时与内存监控</string>
+    <string name="section_history">6. 历史测试记录与汇总统计</string>
+    <string name="btn_export_evidence">一键导出 Evidence ZIP</string>
+    <string name="btn_model_registry">模型准入清单</string>
+    <string name="btn_clear_history">清空历史</string>
+    <string name="empty_image_hint">请从相册选择鱼获照片，或点击上方示例图开始测试</string>
+    <string name="empty_result_hint">选择模型后点击“开始测试”，将在此绘制真实鱼体 Mask 与闭合轮廓</string>
+    <string name="empty_history_hint">暂无测试记录。建议按 A → B → C 顺序在同一张照片上分别运行测试</string>
+    <string name="fixed_prompt_hint">固定提示诊断已开启：点击预览图可设置鱼体内部点，或拖动框选 ROI</string>
+</resources>
