@@ -79,34 +79,34 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
         }
 
         try {
-            val opts = createSessionOptions(threads, enableNnapi = useNnapi, nativeCounter = nativeCounter)
+            val (opts, optsId) = createSessionOptions(threads, enableNnapi = useNnapi, nativeCounter = nativeCounter)
             try {
                 currentBackendLabel = if (useNnapi) "ORT_NNAPI" else "ORT_CPU"
                 encoderSession = env.createSession(encFile.absolutePath, opts).also {
-                    nativeCounter?.sessionsCreated?.incrementAndGet()
+                    nativeCounter?.onSessionCreated("EdgeSAM encoder ($currentBackendLabel)")
                 }
                 decoderSession = env.createSession(decFile.absolutePath, opts).also {
-                    nativeCounter?.sessionsCreated?.incrementAndGet()
+                    nativeCounter?.onSessionCreated("EdgeSAM decoder ($currentBackendLabel)")
                 }
             } finally {
-                closeSessionOptions(opts, nativeCounter)
+                closeSessionOptions(opts, optsId, nativeCounter)
             }
         } catch (t: Throwable) {
             if (useNnapi) {
                 fallbackOccurred = true
                 fallbackReason = "NNAPI execution failed (${t.message}); fell back to ORT CPU."
                 closeSessionsOnly(nativeCounter)
-                val cpuOpts = createSessionOptions(threads, enableNnapi = false, nativeCounter = nativeCounter)
+                val (cpuOpts, cpuOptsId) = createSessionOptions(threads, enableNnapi = false, nativeCounter = nativeCounter)
                 try {
                     currentBackendLabel = "ORT_CPU_FALLBACK"
                     encoderSession = env.createSession(encFile.absolutePath, cpuOpts).also {
-                        nativeCounter?.sessionsCreated?.incrementAndGet()
+                        nativeCounter?.onSessionCreated("EdgeSAM encoder fallback CPU")
                     }
                     decoderSession = env.createSession(decFile.absolutePath, cpuOpts).also {
-                        nativeCounter?.sessionsCreated?.incrementAndGet()
+                        nativeCounter?.onSessionCreated("EdgeSAM decoder fallback CPU")
                     }
                 } finally {
-                    closeSessionOptions(cpuOpts, nativeCounter)
+                    closeSessionOptions(cpuOpts, cpuOptsId, nativeCounter)
                 }
             } else {
                 closeSessionsOnly(nativeCounter)
@@ -129,22 +129,27 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
         threads: Int,
         enableNnapi: Boolean,
         nativeCounter: NativeResourceCounter?
-    ): OrtSession.SessionOptions {
-        nativeCounter?.sessionOptionsCreated?.incrementAndGet()
-        return OrtSession.SessionOptions().apply {
+    ): Pair<OrtSession.SessionOptions, String?> {
+        val id = nativeCounter?.onSessionOptionsCreated("EdgeSAM SessionOptions(threads=$threads, nnapi=$enableNnapi)")
+        val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             if (enableNnapi) {
                 addNnapi()
             }
         }
+        return opts to id
     }
 
-    private fun closeSessionOptions(opts: OrtSession.SessionOptions?, nativeCounter: NativeResourceCounter?) {
+    private fun closeSessionOptions(
+        opts: OrtSession.SessionOptions?,
+        optsId: String?,
+        nativeCounter: NativeResourceCounter?
+    ) {
         if (opts == null) return
         try {
             opts.close()
-            nativeCounter?.sessionOptionsClosed?.incrementAndGet()
+            nativeCounter?.onSessionOptionsClosed(optsId)
         } catch (_: Throwable) {
         }
     }
@@ -180,7 +185,7 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
             val pixels = IntArray(newW * newH)
             val resized = Bitmap.createScaledBitmap(src, newW, newH, true)
             if (resized !== src) {
-                counter?.tempBitmapsCreated?.incrementAndGet()
+                counter?.onTempBitmapCreated(resized, "EdgeSAM scaled ${newW}x${newH}")
                 tracker?.record(
                     stage = "MODEL_B_PRE",
                     owner = "EdgeSamModel",
@@ -228,24 +233,30 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
 
             val encInputName = enc.inputNames.firstOrNull() ?: "image"
             var encInputTensor: OnnxTensor? = null
+            var encInputTensorId: String? = null
             var encResult: OrtSession.Result? = null
+            var encResultId: String? = null
             var embTensor: OnnxTensor? = null
+            var embTensorId: String? = null
             var coordsTensor: OnnxTensor? = null
+            var coordsTensorId: String? = null
             var labelsTensor: OnnxTensor? = null
+            var labelsTensorId: String? = null
             var decResult: OrtSession.Result? = null
+            var decResultId: String? = null
 
             try {
                 encInputTensor = OnnxTensor.createTensor(
                     env,
                     FloatBuffer.wrap(imgArray),
                     longArrayOf(1, 3, targetSize.toLong(), targetSize.toLong())
-                ).also { counter?.inputTensorsCreated?.incrementAndGet() }
+                ).also { encInputTensorId = counter?.onTensorCreated("EdgeSAM encInputTensor") }
                 val tPreEnd = SystemClock.elapsedRealtimeNanos()
 
                 // 1. Encoder execution
                 val tEncExecStart = SystemClock.elapsedRealtimeNanos()
                 encResult = enc.run(mapOf(encInputName to encInputTensor)).also {
-                    counter?.resultObjectsCreated?.incrementAndGet()
+                    encResultId = counter?.onResultCreated("EdgeSAM encResult")
                 }
                 val tEncExecEnd = SystemClock.elapsedRealtimeNanos()
 
@@ -260,14 +271,16 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                 // Close encoder result & input immediately before decoder phase to reduce simultaneous native peak
                 try {
                     encResult.close()
-                    counter?.resultObjectsClosed?.incrementAndGet()
+                    counter?.onResultClosed(encResultId)
                     encResult = null
+                    encResultId = null
                 } catch (_: Throwable) {
                 }
                 try {
                     encInputTensor.close()
-                    counter?.inputTensorsClosed?.incrementAndGet()
+                    counter?.onTensorClosed(encInputTensorId)
                     encInputTensor = null
+                    encInputTensorId = null
                 } catch (_: Throwable) {
                 }
 
@@ -282,13 +295,13 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                 val labels = floatArrayOf(2f, 3f, 1f)
 
                 embTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(embCopy), embShape).also {
-                    counter?.inputTensorsCreated?.incrementAndGet()
+                    embTensorId = counter?.onTensorCreated("EdgeSAM embTensor")
                 }
                 coordsTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(coords), longArrayOf(1, 3, 2)).also {
-                    counter?.inputTensorsCreated?.incrementAndGet()
+                    coordsTensorId = counter?.onTensorCreated("EdgeSAM coordsTensor")
                 }
                 labelsTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(labels), longArrayOf(1, 3)).also {
-                    counter?.inputTensorsCreated?.incrementAndGet()
+                    labelsTensorId = counter?.onTensorCreated("EdgeSAM labelsTensor")
                 }
 
                 // 3. Decoder execution
@@ -299,7 +312,7 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                         "point_coords" to coordsTensor,
                         "point_labels" to labelsTensor
                     )
-                ).also { counter?.resultObjectsCreated?.incrementAndGet() }
+                ).also { decResultId = counter?.onResultCreated("EdgeSAM decResult") }
                 val tDecExecEnd = SystemClock.elapsedRealtimeNanos()
 
                 // 4. Decoder output read: scores [1, M], masks [1, M, mh, mw]
@@ -368,42 +381,42 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
                 decResult?.let {
                     try {
                         it.close()
-                        counter?.resultObjectsClosed?.incrementAndGet()
+                        counter?.onResultClosed(decResultId)
                     } catch (_: Throwable) {
                     }
                 }
                 labelsTensor?.let {
                     try {
                         it.close()
-                        counter?.inputTensorsClosed?.incrementAndGet()
+                        counter?.onTensorClosed(labelsTensorId)
                     } catch (_: Throwable) {
                     }
                 }
                 coordsTensor?.let {
                     try {
                         it.close()
-                        counter?.inputTensorsClosed?.incrementAndGet()
+                        counter?.onTensorClosed(coordsTensorId)
                     } catch (_: Throwable) {
                     }
                 }
                 embTensor?.let {
                     try {
                         it.close()
-                        counter?.inputTensorsClosed?.incrementAndGet()
+                        counter?.onTensorClosed(embTensorId)
                     } catch (_: Throwable) {
                     }
                 }
                 encResult?.let {
                     try {
                         it.close()
-                        counter?.resultObjectsClosed?.incrementAndGet()
+                        counter?.onResultClosed(encResultId)
                     } catch (_: Throwable) {
                     }
                 }
                 encInputTensor?.let {
                     try {
                         it.close()
-                        counter?.inputTensorsClosed?.incrementAndGet()
+                        counter?.onTensorClosed(encInputTensorId)
                     } catch (_: Throwable) {
                     }
                 }
@@ -421,19 +434,23 @@ class EdgeSamModel(private val context: Context) : FishSegmentationModel {
     }
 
     private fun closeSessionsOnly(nativeCounter: NativeResourceCounter?) {
+        var closedCount = 0
         decoderSession?.let {
             try {
                 it.close()
-                nativeCounter?.sessionsClosed?.incrementAndGet()
+                closedCount++
             } catch (_: Throwable) {
             }
         }
         encoderSession?.let {
             try {
                 it.close()
-                nativeCounter?.sessionsClosed?.incrementAndGet()
+                closedCount++
             } catch (_: Throwable) {
             }
+        }
+        if (closedCount > 0) {
+            nativeCounter?.onAllModelSessionsClosed(closedCount, "EdgeSAM encoder/decoder sessions closed")
         }
         decoderSession = null
         encoderSession = null

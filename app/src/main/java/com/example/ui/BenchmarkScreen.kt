@@ -345,6 +345,32 @@ fun BenchmarkScreen(viewModel: BenchmarkViewModel) {
                                 }
 
                                 if (state.fixedManualPromptEnabled) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        StatusBadge(
+                                            text = if (state.manualRoiVerified) "ROI_CONFIRMED (已确认)" else "ROI_UNVERIFIED (未确认)",
+                                            container = if (state.manualRoiVerified) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.errorContainer,
+                                            content = if (state.manualRoiVerified) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                        Text(
+                                            text = state.manualRoiSource,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = { viewModel.confirmCurrentImageRoi() },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("confirm_roi_button")
+                                    ) {
+                                        Text(
+                                            if (state.manualRoiVerified) "重新确认当前 ROI 与提示点" else "确认当前 ROI 与提示点 (三模型共享)"
+                                        )
+                                    }
                                     Text(
                                         text = stringResource(R.string.fixed_prompt_hint),
                                         style = MaterialTheme.typography.labelSmall,
@@ -481,8 +507,7 @@ fun BenchmarkScreen(viewModel: BenchmarkViewModel) {
                                         .fillMaxWidth()
                                         .testTag("configure_matrix_button")
                                 ) {
-                                    val readyCount = state.matrixSlots.count { it.image != null }
-                                    Text("配置 5 类测试矩阵图片 ($readyCount/${state.matrixSlots.size} 已就绪)")
+                                    Text("配置 5 类测试矩阵 (${state.matrixReadiness.admissionStatus.label} · ${state.matrixReadiness.assignedSlots}/${state.matrixSlots.size})")
                                 }
                             }
 
@@ -682,12 +707,14 @@ fun BenchmarkScreen(viewModel: BenchmarkViewModel) {
     if (state.showMatrixSheet) {
         TestMatrixBottomSheet(
             slots = state.matrixSlots,
+            readiness = state.matrixReadiness,
             onPickSlotPhoto = { slotId ->
                 pendingMatrixSlotId = slotId
                 pickMatrixSlotPhoto.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
             },
+            onEditSlotRoi = { slotId -> viewModel.openMatrixSlotRoiEditor(slotId) },
             onPickBatchFill = {
                 pickMatrixBatchPhotos.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -695,6 +722,19 @@ fun BenchmarkScreen(viewModel: BenchmarkViewModel) {
             },
             onSeedSampleSlots = { viewModel.seedSampleMatrixSlots() },
             onDismiss = { viewModel.setMatrixSheetVisible(false) }
+        )
+    }
+
+    val editingSlot = state.editingMatrixSlotId?.let { targetId ->
+        state.matrixSlots.firstOrNull { it.slotId == targetId && it.image != null }
+    }
+    if (editingSlot != null) {
+        MatrixSlotRoiEditorDialog(
+            slot = editingSlot,
+            onSaveAndConfirm = { roi, pt ->
+                viewModel.updateAndConfirmMatrixSlotRoi(editingSlot.slotId, roi, pt)
+            },
+            onDismiss = { viewModel.openMatrixSlotRoiEditor(null) }
         )
     }
 

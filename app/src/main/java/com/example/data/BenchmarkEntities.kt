@@ -80,7 +80,17 @@ data class BenchmarkRunEntity(
     val referenceIou: Double? = null,
     val referenceDice: Double? = null,
     val referenceBoundaryF1: Double? = null,
-    val postErrorModelState: String = "HEALTHY"
+    val postErrorModelState: String = "HEALTHY",
+    // P0-02 R1.1 additions (v3 migration)
+    val matrixAdmissionStatus: String = "SINGLE_RUN",
+    val roiSource: String = "AUTO_DETECTOR",
+    val roiConfirmationStatus: String = "ROI_UNVERIFIED",
+    val modelSessionLifecycleId: String = "NONE",
+    val stabilitySessionId: String = "",
+    val boundaryRoughness: Double = 0.0,
+    val curvatureVariation: Double = 0.0,
+    val compactness: Double = 0.0,
+    val ledgerSessionsAlive: Int = 0
 )
 
 data class ModelAggregateStats(

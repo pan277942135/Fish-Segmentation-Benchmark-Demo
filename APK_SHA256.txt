@@ -1,2 +1,1 @@
-5792a8e108659a6f9c78b6893168d498a607cb32ac508a1f056ca5f925158c4a  FishSegBench-debug.apk
-5792a8e108659a6f9c78b6893168d498a607cb32ac508a1f056ca5f925158c4a  app/build/outputs/apk/debug/app-debug.apk
+69c7b7d4a6a8a57e0fa31d9ea3e8e26790c131f0d33dffd38e4904ec4fc96c29  FishSegBench-debug.apk

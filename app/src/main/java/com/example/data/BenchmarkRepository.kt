@@ -102,7 +102,16 @@ class BenchmarkRepository(
             referenceIou = artifacts.qualityMetrics?.referenceIou,
             referenceDice = artifacts.qualityMetrics?.referenceDice,
             referenceBoundaryF1 = artifacts.qualityMetrics?.referenceBoundaryF1,
-            postErrorModelState = artifacts.postErrorModelState
+            postErrorModelState = artifacts.postErrorModelState,
+            matrixAdmissionStatus = artifacts.matrixAdmissionStatus,
+            roiSource = artifacts.detectorResult.roiSource,
+            roiConfirmationStatus = artifacts.detectorResult.roiConfirmationStatus,
+            modelSessionLifecycleId = artifacts.nativeAudit.modelSessionLifecycleId,
+            stabilitySessionId = artifacts.nativeAudit.stabilitySessionId,
+            boundaryRoughness = artifacts.qualityMetrics?.boundaryRoughness ?: 0.0,
+            curvatureVariation = artifacts.qualityMetrics?.curvatureVariation ?: 0.0,
+            compactness = artifacts.qualityMetrics?.compactness ?: 0.0,
+            ledgerSessionsAlive = artifacts.nativeAudit.ledgerSessionsAlive
         )
         dao.insertRun(entity)
         return entity
@@ -127,10 +136,11 @@ class BenchmarkRepository(
         runId: String,
         runRelativeDir: String,
         releaseMs: Double,
-        afterReleaseSample: MemorySample
+        afterReleaseSample: MemorySample,
+        ledgerSnapshot: List<com.example.benchmark.core.NativeResourceLedgerEvent> = emptyList()
     ) {
         dao.updateReleaseMetrics(runId, releaseMs, afterReleaseSample.appPssMb)
-        diskStore.updateMemoryAndTimingRelease(runRelativeDir, releaseMs, afterReleaseSample)
+        diskStore.updateMemoryAndTimingRelease(runRelativeDir, releaseMs, afterReleaseSample, ledgerSnapshot)
     }
 
     suspend fun getAllRunsChronological(): List<BenchmarkRunEntity> =

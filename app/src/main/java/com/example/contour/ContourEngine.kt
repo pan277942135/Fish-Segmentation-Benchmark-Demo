@@ -116,11 +116,15 @@ class ContourEngine {
             areaPx = area,
             maskAreaRatio = maskOutcome.maskAreaRatio,
             componentCountBeforeFilter = maskOutcome.componentCountBeforeFilter,
-            boundaryClosed = isBoundaryClosed && area > 0.0,
-            boundarySmoothness = 0.0
+            boundaryClosed = isBoundaryClosed && area > 0.0
         )
-        val smoothness = QualityMetricsCalculator.computeBoundarySmoothness(partial)
-        return partial.copy(boundarySmoothness = smoothness)
+        val breakdown = QualityMetricsCalculator.computeBoundaryBreakdown(partial)
+        return partial.copy(
+            boundaryRoughness = breakdown.boundaryRoughness,
+            curvatureVariation = breakdown.curvatureVariation,
+            compactness = breakdown.compactness,
+            boundarySmoothness = breakdown.boundarySmoothness
+        )
     }
 
     fun renderOverlayBitmap(
@@ -165,7 +169,7 @@ class ContourEngine {
             if (mask[i]) tintPixels[i] = tintColor
         }
         val tintBitmap = Bitmap.createBitmap(tintPixels, w, h, Bitmap.Config.ARGB_8888)
-        nativeCounter?.tempBitmapsCreated?.incrementAndGet()
+        nativeCounter?.onTempBitmapCreated(tintBitmap, "ContourEngine mask tint overlay")
         try {
             canvas.drawBitmap(tintBitmap, 0f, 0f, null)
         } finally {

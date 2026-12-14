@@ -190,6 +190,7 @@ class MagicTouchV2Model internal constructor(
 
         if (runner.isReady && !healthy) {
             runner.release()
+            nativeCounter?.onAllModelSessionsClosed(1, "Reset unhealthy MagicTouch session")
         }
 
         fallbackOccurred = false
@@ -201,7 +202,7 @@ class MagicTouchV2Model internal constructor(
             fallbackOccurred = true
             fallbackReason = fallbackMessages.joinToString("; ")
         }
-        nativeCounter?.sessionsCreated?.incrementAndGet()
+        nativeCounter?.onSessionCreated("MagicTouch InteractiveSegmenter ($currentBackendLabel)")
         healthy = runner.isReady
 
         val elapsedMs = (SystemClock.elapsedRealtimeNanos() - tStart) / 1_000_000.0
@@ -238,7 +239,7 @@ class MagicTouchV2Model internal constructor(
             // CRITICAL FIX (P0-02A): Create an isolated ARGB_8888 copy whose ownership is transferred exclusively
             // to MPImage. MPImage.close() recycles its wrapped bitmap, leaving callerBitmap untouched for UI & overlay!
             val isolatedInputCopy = callerBitmap.copy(Bitmap.Config.ARGB_8888, false)
-            counter?.tempBitmapsCreated?.incrementAndGet()
+            counter?.onTempBitmapCreated(isolatedInputCopy, "MagicTouch isolated ARGB_8888 copy")
             tracker?.record(
                 stage = "MODEL_A_PRE",
                 owner = "MagicTouchV2Model",
@@ -283,7 +284,11 @@ class MagicTouchV2Model internal constructor(
             } finally {
                 val alreadyRecycledByMpImage = isolatedInputCopy.isRecycled
                 if (alreadyRecycledByMpImage) {
-                    counter?.tempBitmapsRecycled?.incrementAndGet()
+                    counter?.onTempBitmapRecycledExternally(
+                        bmp = isolatedInputCopy,
+                        state = "RECYCLED",
+                        note = "Recycled by MPImage.close()"
+                    )
                     counter?.doubleRecyclePrevented?.incrementAndGet()
                     tracker?.record(
                         stage = "MODEL_A_FINALLY",
@@ -311,7 +316,7 @@ class MagicTouchV2Model internal constructor(
         val wasReady = runner.isReady
         runner.release()
         if (wasReady) {
-            nativeCounter?.sessionsClosed?.incrementAndGet()
+            nativeCounter?.onAllModelSessionsClosed(1, "MagicTouchV2 released")
         }
         currentBackendLabel = "UNLOADED"
         healthy = true

@@ -13,10 +13,14 @@ import com.example.benchmark.core.BenchmarkOrchestrator
 import com.example.benchmark.core.BenchmarkRunArtifacts
 import com.example.benchmark.core.CandidateModel
 import com.example.benchmark.core.ComparisonProtocol
+import com.example.benchmark.core.ConfirmedRoiPrompt
 import com.example.benchmark.core.ContourPoint
 import com.example.benchmark.core.ImageLoaderHelper
 import com.example.benchmark.core.InferenceBackend
 import com.example.benchmark.core.LoadedImageInput
+import com.example.benchmark.core.MatrixAdmissionEvaluator
+import com.example.benchmark.core.MatrixAdmissionStatus
+import com.example.benchmark.core.MatrixReadinessReport
 import com.example.benchmark.core.MatrixSlotItem
 import com.example.benchmark.core.ReferenceMaskInput
 import com.example.benchmark.core.RoiGeometryMode
@@ -88,7 +92,12 @@ data class BenchmarkUiState(
     val fixedManualPromptEnabled: Boolean = true,
     val manualPointNorm: Pair<Float, Float>? = Pair(0.50f, 0.50f),
     val manualRoiNorm: RectF? = RectF(0.14f, 0.22f, 0.86f, 0.78f),
+    val manualRoiVerified: Boolean = false,
+    val manualRoiSource: String = "DEFAULT_UNVERIFIED_ROI",
+    val confirmedPromptsBySha: Map<String, ConfirmedRoiPrompt> = emptyMap(),
     val matrixSlots: List<MatrixSlotItem> = defaultMatrixSlots(),
+    val matrixReadiness: MatrixReadinessReport = MatrixAdmissionEvaluator.evaluate(defaultMatrixSlots()),
+    val editingMatrixSlotId: String? = null,
     val isRunning: Boolean = false,
     val progressText: String? = null,
     val activeDisplayTab: MaskDisplayTab = MaskDisplayTab.OVERLAY,
@@ -147,12 +156,10 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             try {
                 val loaded = imageLoader.loadFromUri(uri)
-                _uiState.update {
-                    it.copy(
-                        currentImage = loaded,
-                        statusBanner = "已加载图片: ${loaded.displayName} (${loaded.width}×${loaded.height})"
-                    )
-                }
+                applyCurrentImageWithPromptState(
+                    loaded = loaded,
+                    banner = "已加载图片: ${loaded.displayName} (${loaded.width}×${loaded.height})"
+                )
             } catch (t: Throwable) {
                 _uiState.update { it.copy(statusBanner = "图片加载失败: ${t.message}") }
             }
@@ -165,10 +172,16 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 _uiState.update { it.copy(progressText = "正在解码批量图片 (${uris.size}张)...") }
                 val loadedList = uris.map { imageLoader.loadFromUri(it) }
-                _uiState.update {
-                    it.copy(
+                val first = loadedList.first()
+                _uiState.update { cur ->
+                    val prompt = promptStateForImage(cur, first)
+                    cur.copy(
                         batchImages = loadedList,
-                        currentImage = loadedList.first(),
+                        currentImage = first,
+                        manualRoiNorm = prompt.roiNorm,
+                        manualPointNorm = prompt.promptPointNorm,
+                        manualRoiVerified = prompt.roiVerifiedByUser,
+                        manualRoiSource = prompt.roiSource,
                         testMode = TestMode.BATCH,
                         progressText = null,
                         statusBanner = "已载入批量队列 ${loadedList.size} 张照片"
@@ -186,17 +199,46 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             try {
                 val loaded = imageLoader.loadFromUri(uri)
-                val updated = _uiState.value.matrixSlots.map { slot ->
+                val curSlots = _uiState.value.matrixSlots
+                val duplicateSlot = curSlots.firstOrNull {
+                    it.slotId != slotId && it.image?.sha256 == loaded.sha256
+                }
+                if (duplicateSlot != null) {
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "拒绝指派：${loaded.displayName} 与槽位 ${duplicateSlot.slotId} 的 SHA-256 重复，禁止同一图片冒充不同样本"
+                        )
+                    }
+                    return@launch
+                }
+
+                val savedPrompt = _uiState.value.confirmedPromptsBySha[loaded.sha256]
+                val updated = curSlots.map { slot ->
                     if (slot.slotId == slotId) {
-                        slot.copy(image = loaded, imageSourceType = "CUSTOM_GALLERY")
+                        slot.copy(
+                            image = loaded,
+                            imageSourceType = "CUSTOM_GALLERY",
+                            controlRoiNorm = savedPrompt?.roiNorm ?: RectF(0.14f, 0.22f, 0.86f, 0.78f),
+                            controlPointNorm = savedPrompt?.promptPointNorm ?: Pair(0.50f, 0.50f),
+                            roiVerifiedByUser = savedPrompt?.roiVerifiedByUser ?: false,
+                            roiConfirmationStatus = savedPrompt?.roiConfirmationStatus ?: "ROI_UNVERIFIED",
+                            roiSource = savedPrompt?.roiSource ?: "DEFAULT_UNVERIFIED_ROI"
+                        )
                     } else slot
                 }
+                val readiness = MatrixAdmissionEvaluator.evaluate(updated)
                 repository.saveMatrixMetadata(updated)
-                _uiState.update {
-                    it.copy(
+                _uiState.update { cur ->
+                    val prompt = promptStateForImage(cur, loaded)
+                    cur.copy(
                         matrixSlots = updated,
+                        matrixReadiness = readiness,
                         currentImage = loaded,
-                        statusBanner = "已指派矩阵槽位 $slotId: ${loaded.displayName}"
+                        manualRoiNorm = prompt.roiNorm,
+                        manualPointNorm = prompt.promptPointNorm,
+                        manualRoiVerified = prompt.roiVerifiedByUser,
+                        manualRoiSource = prompt.roiSource,
+                        statusBanner = "已指派矩阵槽位 $slotId: ${loaded.displayName} (${readiness.admissionStatus.label})"
                     )
                 }
             } catch (t: Throwable) {
@@ -211,17 +253,46 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 val loadedList = uris.map { imageLoader.loadFromUri(it) }
                 val curSlots = _uiState.value.matrixSlots.toMutableList()
-                loadedList.forEachIndexed { idx, img ->
-                    if (idx < curSlots.size) {
-                        curSlots[idx] = curSlots[idx].copy(image = img, imageSourceType = "CUSTOM_GALLERY")
+                val seenShas = HashSet<String>()
+                var assignedCount = 0
+                var skippedDuplicates = 0
+                val prompts = _uiState.value.confirmedPromptsBySha
+
+                loadedList.forEach { img ->
+                    if (!seenShas.add(img.sha256)) {
+                        skippedDuplicates++
+                    } else if (assignedCount < curSlots.size) {
+                        val savedPrompt = prompts[img.sha256]
+                        curSlots[assignedCount] = curSlots[assignedCount].copy(
+                            image = img,
+                            imageSourceType = "CUSTOM_GALLERY",
+                            controlRoiNorm = savedPrompt?.roiNorm ?: RectF(0.14f, 0.22f, 0.86f, 0.78f),
+                            controlPointNorm = savedPrompt?.promptPointNorm ?: Pair(0.50f, 0.50f),
+                            roiVerifiedByUser = savedPrompt?.roiVerifiedByUser ?: false,
+                            roiConfirmationStatus = savedPrompt?.roiConfirmationStatus ?: "ROI_UNVERIFIED",
+                            roiSource = savedPrompt?.roiSource ?: "DEFAULT_UNVERIFIED_ROI"
+                        )
+                        assignedCount++
                     }
                 }
+                val readiness = MatrixAdmissionEvaluator.evaluate(curSlots)
                 repository.saveMatrixMetadata(curSlots)
-                _uiState.update {
-                    it.copy(
+                _uiState.update { cur ->
+                    val first = loadedList.first()
+                    val prompt = promptStateForImage(cur, first)
+                    cur.copy(
                         matrixSlots = curSlots,
-                        currentImage = loadedList.first(),
-                        statusBanner = "已填充 ${minOf(loadedList.size, curSlots.size)} 个测试矩阵槽位"
+                        matrixReadiness = readiness,
+                        currentImage = first,
+                        manualRoiNorm = prompt.roiNorm,
+                        manualPointNorm = prompt.promptPointNorm,
+                        manualRoiVerified = prompt.roiVerifiedByUser,
+                        manualRoiSource = prompt.roiSource,
+                        statusBanner = if (skippedDuplicates > 0) {
+                            "已填充 $assignedCount 个独特槽位 (${readiness.admissionStatus.label})，跳过 $skippedDuplicates 张重复 SHA 图片"
+                        } else {
+                            "已填充 $assignedCount/${curSlots.size} 个测试矩阵槽位 (${readiness.admissionStatus.label})"
+                        }
                     )
                 }
             } catch (t: Throwable) {
@@ -230,21 +301,58 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /**
+     * Seeds only the 2 genuinely distinct bundled samples (bass & carp) into 2 unique slots.
+     * Never duplicates SHAs across 10 slots, resulting in PARTIAL_MATRIX (2/10) with ROI_UNVERIFIED until user confirms.
+     */
     fun seedSampleMatrixSlots() {
         viewModelScope.launch {
             try {
                 val bass = imageLoader.loadFromDrawableRes(R.drawable.img_sample_fish_bass, "sample_bass_deck.jpg")
                 val carp = imageLoader.loadFromDrawableRes(R.drawable.img_sample_fish_carp, "sample_carp_handheld.jpg")
-                val updated = _uiState.value.matrixSlots.mapIndexed { idx, slot ->
-                    val img = if (idx % 2 == 0) bass else carp
-                    slot.copy(image = img, imageSourceType = "BUNDLED_SAMPLE")
+                val prompts = _uiState.value.confirmedPromptsBySha
+                val updated = BenchmarkUiState.defaultMatrixSlots().mapIndexed { idx, slot ->
+                    when (idx) {
+                        0 -> {
+                            val sp = prompts[bass.sha256]
+                            slot.copy(
+                                image = bass,
+                                imageSourceType = "BUNDLED_SAMPLE",
+                                controlRoiNorm = sp?.roiNorm ?: RectF(0.14f, 0.22f, 0.86f, 0.78f),
+                                controlPointNorm = sp?.promptPointNorm ?: Pair(0.50f, 0.50f),
+                                roiVerifiedByUser = sp?.roiVerifiedByUser ?: false,
+                                roiConfirmationStatus = sp?.roiConfirmationStatus ?: "ROI_UNVERIFIED",
+                                roiSource = sp?.roiSource ?: "DEFAULT_UNVERIFIED_ROI"
+                            )
+                        }
+                        2 -> {
+                            val sp = prompts[carp.sha256]
+                            slot.copy(
+                                image = carp,
+                                imageSourceType = "BUNDLED_SAMPLE",
+                                controlRoiNorm = sp?.roiNorm ?: RectF(0.14f, 0.22f, 0.86f, 0.78f),
+                                controlPointNorm = sp?.promptPointNorm ?: Pair(0.50f, 0.50f),
+                                roiVerifiedByUser = sp?.roiVerifiedByUser ?: false,
+                                roiConfirmationStatus = sp?.roiConfirmationStatus ?: "ROI_UNVERIFIED",
+                                roiSource = sp?.roiSource ?: "DEFAULT_UNVERIFIED_ROI"
+                            )
+                        }
+                        else -> slot
+                    }
                 }
+                val readiness = MatrixAdmissionEvaluator.evaluate(updated)
                 repository.saveMatrixMetadata(updated)
-                _uiState.update {
-                    it.copy(
+                _uiState.update { cur ->
+                    val prompt = promptStateForImage(cur, bass)
+                    cur.copy(
                         matrixSlots = updated,
+                        matrixReadiness = readiness,
                         currentImage = bass,
-                        statusBanner = "已使用内置示例图填充 10 个矩阵槽位 (标记为 BUNDLED_SAMPLE)"
+                        manualRoiNorm = prompt.roiNorm,
+                        manualPointNorm = prompt.promptPointNorm,
+                        manualRoiVerified = prompt.roiVerifiedByUser,
+                        manualRoiSource = prompt.roiSource,
+                        statusBanner = "已指派 2 张唯一内置示例 (${readiness.admissionStatus.label} 2/10)，禁止重复 SHA 冒充 10/10"
                     )
                 }
             } catch (t: Throwable) {
@@ -259,12 +367,10 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 val resId = if (isCarp) R.drawable.img_sample_fish_carp else R.drawable.img_sample_fish_bass
                 val label = if (isCarp) "sample_carp_handheld.jpg" else "sample_bass_deck.jpg"
                 val loaded = imageLoader.loadFromDrawableRes(resId, label)
-                _uiState.update {
-                    it.copy(
-                        currentImage = loaded,
-                        statusBanner = "已加载内置示例: $label (${loaded.width}×${loaded.height})"
-                    )
-                }
+                applyCurrentImageWithPromptState(
+                    loaded = loaded,
+                    banner = "已加载内置示例: $label (${loaded.width}×${loaded.height})"
+                )
             } catch (t: Throwable) {
                 _uiState.update { it.copy(statusBanner = "示例图加载失败: ${t.message}") }
             }
@@ -318,7 +424,9 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
             it.copy(
                 comparisonProtocol = ComparisonProtocol.FIXED_PROMPT_CONTROL,
                 fixedManualPromptEnabled = true,
-                manualPointNorm = Pair(xNorm.coerceIn(0.02f, 0.98f), yNorm.coerceIn(0.02f, 0.98f))
+                manualPointNorm = Pair(xNorm.coerceIn(0.02f, 0.98f), yNorm.coerceIn(0.02f, 0.98f)),
+                manualRoiVerified = false,
+                manualRoiSource = "CUSTOM_UNVERIFIED_ROI"
             )
         }
     }
@@ -329,7 +437,99 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 comparisonProtocol = ComparisonProtocol.FIXED_PROMPT_CONTROL,
                 fixedManualPromptEnabled = true,
                 manualRoiNorm = roiNorm,
-                manualPointNorm = if (roiNorm != null) Pair(roiNorm.centerX(), roiNorm.centerY()) else it.manualPointNorm
+                manualPointNorm = if (roiNorm != null) Pair(roiNorm.centerX(), roiNorm.centerY()) else it.manualPointNorm,
+                manualRoiVerified = false,
+                manualRoiSource = "CUSTOM_UNVERIFIED_ROI"
+            )
+        }
+    }
+
+    fun confirmCurrentImageRoi() {
+        val state = _uiState.value
+        val img = state.currentImage ?: return
+        val roi = state.manualRoiNorm ?: RectF(0.14f, 0.22f, 0.86f, 0.78f)
+        val pt = state.manualPointNorm ?: Pair(roi.centerX(), roi.centerY())
+        val confirmed = ConfirmedRoiPrompt(
+            imageSha256 = img.sha256,
+            roiNorm = RectF(roi),
+            promptPointNorm = pt,
+            roiVerifiedByUser = true,
+            roiSource = "USER_MANUAL_CONFIRMED",
+            roiConfirmationStatus = "ROI_CONFIRMED"
+        )
+        val updatedPrompts = state.confirmedPromptsBySha + (img.sha256 to confirmed)
+        val updatedSlots = state.matrixSlots.map { slot ->
+            if (slot.image?.sha256 == img.sha256) {
+                slot.copy(
+                    controlRoiNorm = RectF(roi),
+                    controlPointNorm = pt,
+                    roiVerifiedByUser = true,
+                    roiConfirmationStatus = "ROI_CONFIRMED",
+                    roiSource = "USER_MANUAL_CONFIRMED"
+                )
+            } else slot
+        }
+        val readiness = MatrixAdmissionEvaluator.evaluate(updatedSlots)
+        viewModelScope.launch { repository.saveMatrixMetadata(updatedSlots) }
+        _uiState.update {
+            it.copy(
+                manualRoiNorm = RectF(roi),
+                manualPointNorm = pt,
+                manualRoiVerified = true,
+                manualRoiSource = "USER_MANUAL_CONFIRMED",
+                confirmedPromptsBySha = updatedPrompts,
+                matrixSlots = updatedSlots,
+                matrixReadiness = readiness,
+                statusBanner = "已确认图片 ${img.displayName} 的 ROI 与提示点 (ROI_CONFIRMED，三模型共享)"
+            )
+        }
+    }
+
+    fun openMatrixSlotRoiEditor(slotId: String?) {
+        _uiState.update { it.copy(editingMatrixSlotId = slotId) }
+    }
+
+    fun updateAndConfirmMatrixSlotRoi(slotId: String, roiNorm: RectF, pointNorm: Pair<Float, Float>) {
+        val state = _uiState.value
+        val targetSlot = state.matrixSlots.firstOrNull { it.slotId == slotId } ?: return
+        val sha = targetSlot.image?.sha256
+        val updatedSlots = state.matrixSlots.map { slot ->
+            if (slot.slotId == slotId) {
+                slot.copy(
+                    controlRoiNorm = RectF(roiNorm),
+                    controlPointNorm = pointNorm,
+                    roiVerifiedByUser = true,
+                    roiConfirmationStatus = "ROI_CONFIRMED",
+                    roiSource = "USER_MANUAL_CONFIRMED"
+                )
+            } else slot
+        }
+        val updatedPrompts = if (sha != null) {
+            state.confirmedPromptsBySha + (
+                sha to ConfirmedRoiPrompt(
+                    imageSha256 = sha,
+                    roiNorm = RectF(roiNorm),
+                    promptPointNorm = pointNorm,
+                    roiVerifiedByUser = true,
+                    roiSource = "USER_MANUAL_CONFIRMED",
+                    roiConfirmationStatus = "ROI_CONFIRMED"
+                )
+            )
+        } else state.confirmedPromptsBySha
+        val readiness = MatrixAdmissionEvaluator.evaluate(updatedSlots)
+        viewModelScope.launch { repository.saveMatrixMetadata(updatedSlots) }
+        _uiState.update { cur ->
+            val syncCurrent = cur.currentImage?.sha256 == sha
+            cur.copy(
+                matrixSlots = updatedSlots,
+                matrixReadiness = readiness,
+                confirmedPromptsBySha = updatedPrompts,
+                editingMatrixSlotId = null,
+                manualRoiNorm = if (syncCurrent) RectF(roiNorm) else cur.manualRoiNorm,
+                manualPointNorm = if (syncCurrent) pointNorm else cur.manualPointNorm,
+                manualRoiVerified = if (syncCurrent) true else cur.manualRoiVerified,
+                manualRoiSource = if (syncCurrent) "USER_MANUAL_CONFIRMED" else cur.manualRoiSource,
+                statusBanner = "已保存并确认槽位 $slotId 的 ROI (ROI_CONFIRMED)"
             )
         }
     }
@@ -357,10 +557,10 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
     fun releaseLoadedModel() {
         if (_uiState.value.isRunning) return
         viewModelScope.launch {
-            val (releaseMs, sample) = orchestrator.releaseActiveModel()
+            val (releaseMs, sample) = orchestrator.releaseActiveModel(releasedRunId = "MANUAL_RELEASE")
             if (sample != null) {
                 lastSavedRun?.let { (runId, relDir) ->
-                    repository.recordModelRelease(runId, relDir, releaseMs, sample)
+                    repository.recordModelRelease(runId, relDir, releaseMs, sample, orchestrator.getLedgerSnapshot())
                 }
             }
             _uiState.update {
@@ -383,14 +583,20 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        if (state.testMode == TestMode.TEST_MATRIX && state.matrixSlots.none { it.image != null }) {
-            _uiState.update {
-                it.copy(
-                    showMatrixSheet = true,
-                    statusBanner = "测试矩阵尚未配置图片：请先为 5 类场景槽位选图或一键填充示例图"
-                )
+        if (state.testMode == TestMode.TEST_MATRIX) {
+            val readiness = MatrixAdmissionEvaluator.evaluate(state.matrixSlots)
+            if (readiness.admissionStatus == MatrixAdmissionStatus.EMPTY_FORBIDDEN ||
+                readiness.admissionStatus == MatrixAdmissionStatus.DUPLICATE_SHA_FORBIDDEN
+            ) {
+                _uiState.update {
+                    it.copy(
+                        matrixReadiness = readiness,
+                        showMatrixSheet = true,
+                        statusBanner = readiness.blockingReason ?: "测试矩阵未通过准入校验"
+                    )
+                }
+                return
             }
-            return
         }
 
         activeJob = viewModelScope.launch {
@@ -449,14 +655,19 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
     private suspend fun runSingleModelSequence(state: BenchmarkUiState, images: List<LoadedImageInput>) {
         val total = images.size
         images.forEachIndexed { idx, img ->
+            val prompt = promptStateForImage(state, img)
             _uiState.update {
                 it.copy(
                     currentImage = img,
+                    manualRoiNorm = prompt.roiNorm,
+                    manualPointNorm = prompt.promptPointNorm,
+                    manualRoiVerified = prompt.roiVerifiedByUser,
+                    manualRoiSource = prompt.roiSource,
                     progressText = "${state.selectedModel.shortCode} · ${idx + 1}/$total (${state.comparisonProtocol.label})"
                 )
             }
-            val fixedPt = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) state.manualPointNorm else null
-            val fixedRoi = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) state.manualRoiNorm else null
+            val fixedPt = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) prompt.promptPointNorm else null
+            val fixedRoi = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) prompt.roiNorm else null
             val geom = if (state.selectedModel == CandidateModel.MODEL_C_U2NETP) state.roiGeometryMode else RoiGeometryMode.NA
             val artifacts = orchestrator.executeSingleRun(
                 image = img,
@@ -466,6 +677,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 comparisonMode = state.comparisonProtocol.id,
                 fixedManualPointNorm = fixedPt,
                 fixedManualRoiNorm = fixedRoi,
+                roiVerifiedByUser = prompt.roiVerifiedByUser,
                 roiGeometryMode = geom,
                 cpuThreads = state.cpuThreads
             )
@@ -476,7 +688,12 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
     private suspend fun runFairAbcSuite(state: BenchmarkUiState, img: LoadedImageInput) {
         val groupId = "fair_${UUID.randomUUID().toString().take(8)}"
         val sharedDetector = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) {
-            orchestrator.buildFixedControlPrompt(state.manualPointNorm, state.manualRoiNorm, sharedAcrossModels = true)
+            orchestrator.buildFixedControlPrompt(
+                pointNorm = state.manualPointNorm,
+                roiNorm = state.manualRoiNorm,
+                roiVerifiedByUser = state.manualRoiVerified,
+                sharedAcrossModels = true
+            )
         } else {
             _uiState.update { it.copy(progressText = "执行统一 Detector (1次共享检测)...") }
             orchestrator.detectAutoShared(img)
@@ -494,6 +711,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 requestedBackend = state.requestedBackend,
                 comparisonMode = state.comparisonProtocol.id,
                 comparisonGroupId = groupId,
+                roiVerifiedByUser = state.manualRoiVerified,
                 precomputedDetectorResult = sharedDetector,
                 roiGeometryMode = geom,
                 cpuThreads = state.cpuThreads,
@@ -514,6 +732,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 requestedBackend = state.requestedBackend,
                 fixedPointNorm = state.manualPointNorm,
                 fixedRoiNorm = state.manualRoiNorm,
+                roiVerifiedByUser = state.manualRoiVerified,
                 cpuThreads = state.cpuThreads
             ) { art, rec ->
                 _uiState.update {
@@ -537,7 +756,12 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
     private suspend fun runRoiGeometryComparison(state: BenchmarkUiState, img: LoadedImageInput) {
         val groupId = "geom_${UUID.randomUUID().toString().take(8)}"
         val sharedDetector = if (state.comparisonProtocol == ComparisonProtocol.FIXED_PROMPT_CONTROL) {
-            orchestrator.buildFixedControlPrompt(state.manualPointNorm, state.manualRoiNorm, sharedAcrossModels = true)
+            orchestrator.buildFixedControlPrompt(
+                pointNorm = state.manualPointNorm,
+                roiNorm = state.manualRoiNorm,
+                roiVerifiedByUser = state.manualRoiVerified,
+                sharedAcrossModels = true
+            )
         } else {
             orchestrator.detectAutoShared(img)
         }
@@ -552,6 +776,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 requestedBackend = state.requestedBackend,
                 comparisonMode = TestMode.ROI_GEOMETRY_AB.id,
                 comparisonGroupId = groupId,
+                roiVerifiedByUser = state.manualRoiVerified,
                 precomputedDetectorResult = sharedDetector,
                 roiGeometryMode = geom,
                 cpuThreads = state.cpuThreads,
@@ -562,6 +787,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private suspend fun runTestMatrixSuite(state: BenchmarkUiState) {
+        val readiness = MatrixAdmissionEvaluator.evaluate(state.matrixSlots)
         val activeSlots = state.matrixSlots.filter { it.image != null }
         repository.saveMatrixMetadata(state.matrixSlots)
 
@@ -571,11 +797,12 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 ReferenceMaskInput(slot.referenceMaskWidth, slot.referenceMaskHeight, slot.referenceMaskBinary)
             } else null
 
-            // Phase 1: FIXED_PROMPT_CONTROL -> 1x Cold + 2x Warm across A, B, C
+            // Phase 1: FIXED_PROMPT_CONTROL -> 1x Cold + 2x Warm across A, B, C (strictly sharing same slot ROI & prompt)
             val fixedGroup = "mtx_fixed_${slot.slotId}_${UUID.randomUUID().toString().take(6)}"
             val fixedPrompt = orchestrator.buildFixedControlPrompt(
                 pointNorm = slot.controlPointNorm,
                 roiNorm = slot.controlRoiNorm,
+                roiVerifiedByUser = slot.roiVerifiedByUser,
                 sharedAcrossModels = true
             )
             CandidateModel.entries.forEach { model ->
@@ -585,7 +812,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                     _uiState.update {
                         it.copy(
                             currentImage = img,
-                            progressText = "矩阵 [${sIdx + 1}/${activeSlots.size}] ${slot.category.label} · 固定对照 ${model.shortCode} (${if (isCold) "Cold" else "Warm$rep"})"
+                            progressText = "矩阵 [${readiness.admissionStatus.label} ${sIdx + 1}/${activeSlots.size}] ${slot.category.label} · 固定对照 ${model.shortCode} (${if (isCold) "Cold" else "Warm$rep"})"
                         )
                     }
                     val art = orchestrator.executeSingleRun(
@@ -595,9 +822,11 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                         requestedBackend = state.requestedBackend,
                         comparisonMode = ComparisonProtocol.FIXED_PROMPT_CONTROL.id,
                         comparisonGroupId = fixedGroup,
+                        roiVerifiedByUser = slot.roiVerifiedByUser,
                         precomputedDetectorResult = fixedPrompt,
                         roiGeometryMode = if (model == CandidateModel.MODEL_C_U2NETP) state.roiGeometryMode else RoiGeometryMode.NA,
                         matrixCategory = slot.category.id,
+                        matrixAdmissionStatus = readiness.verdictTag,
                         referenceMask = refMask,
                         cpuThreads = state.cpuThreads,
                         forceReleaseAfterRun = releaseAfter
@@ -613,7 +842,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update {
                     it.copy(
                         currentImage = img,
-                        progressText = "矩阵 [${sIdx + 1}/${activeSlots.size}] ${slot.category.label} · 自动检测 ${model.shortCode}"
+                        progressText = "矩阵 [${readiness.admissionStatus.label} ${sIdx + 1}/${activeSlots.size}] ${slot.category.label} · 自动检测 ${model.shortCode}"
                     )
                 }
                 val art = orchestrator.executeSingleRun(
@@ -626,6 +855,7 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                     precomputedDetectorResult = sharedAuto,
                     roiGeometryMode = if (model == CandidateModel.MODEL_C_U2NETP) state.roiGeometryMode else RoiGeometryMode.NA,
                     matrixCategory = slot.category.id,
+                    matrixAdmissionStatus = readiness.verdictTag,
                     referenceMask = refMask,
                     cpuThreads = state.cpuThreads,
                     forceReleaseAfterRun = true
@@ -633,6 +863,44 @@ class BenchmarkViewModel(application: Application) : AndroidViewModel(applicatio
                 publishArtifact(art, img.displayName)
             }
         }
+    }
+
+    private fun applyCurrentImageWithPromptState(loaded: LoadedImageInput, banner: String) {
+        _uiState.update { cur ->
+            val prompt = promptStateForImage(cur, loaded)
+            cur.copy(
+                currentImage = loaded,
+                manualRoiNorm = prompt.roiNorm,
+                manualPointNorm = prompt.promptPointNorm,
+                manualRoiVerified = prompt.roiVerifiedByUser,
+                manualRoiSource = prompt.roiSource,
+                statusBanner = banner
+            )
+        }
+    }
+
+    private fun promptStateForImage(state: BenchmarkUiState, img: LoadedImageInput): ConfirmedRoiPrompt {
+        val saved = state.confirmedPromptsBySha[img.sha256]
+        if (saved != null) return saved
+        val matchingSlot = state.matrixSlots.firstOrNull { it.image?.sha256 == img.sha256 }
+        if (matchingSlot != null) {
+            return ConfirmedRoiPrompt(
+                imageSha256 = img.sha256,
+                roiNorm = RectF(matchingSlot.controlRoiNorm),
+                promptPointNorm = matchingSlot.controlPointNorm,
+                roiVerifiedByUser = matchingSlot.roiVerifiedByUser,
+                roiSource = matchingSlot.roiSource,
+                roiConfirmationStatus = matchingSlot.roiConfirmationStatus
+            )
+        }
+        return ConfirmedRoiPrompt(
+            imageSha256 = img.sha256,
+            roiNorm = RectF(0.14f, 0.22f, 0.86f, 0.78f),
+            promptPointNorm = Pair(0.50f, 0.50f),
+            roiVerifiedByUser = false,
+            roiSource = "DEFAULT_UNVERIFIED_ROI",
+            roiConfirmationStatus = "ROI_UNVERIFIED"
+        )
     }
 
     private suspend fun publishArtifact(artifacts: BenchmarkRunArtifacts, displayName: String) {

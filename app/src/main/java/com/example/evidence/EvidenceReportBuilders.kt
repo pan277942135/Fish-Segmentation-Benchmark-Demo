@@ -76,8 +76,8 @@ internal object EvidenceReportBuilders {
     fun buildDetectorComparisonCsv(rootDir: File, runs: List<BenchmarkRunEntity>): String {
         val sb = StringBuilder(
             "detector_run_id,run_id,comparison_group_id,model_id,image_sha256,detector_status," +
-                "prompt_source,fallback_reason,detector_ms,prompt_gen_ms,roi_norm,prompt_point_norm," +
-                "confidence,shared_across_models,seg_to_visible_ms,status\n"
+                "prompt_source,roi_source,roi_confirmation_status,fallback_reason,detector_ms,prompt_gen_ms," +
+                "roi_norm,prompt_point_norm,confidence,shared_across_models,seg_to_visible_ms,status\n"
         )
         runs.forEach { r ->
             val detJson = readJsonIfExists(File(File(rootDir, r.runRelativeDir), "detector.json"))
@@ -89,7 +89,7 @@ internal object EvidenceReportBuilders {
             sb.append(
                 listOf(
                     r.detectorRunId, r.runId, r.comparisonGroupId, r.modelId, r.imageSha256,
-                    detStatus, r.promptSource, csvEscape(fallbackReason),
+                    detStatus, r.promptSource, r.roiSource, r.roiConfirmationStatus, csvEscape(fallbackReason),
                     fmt2(r.detectorMs), fmt2(r.promptGenerationMs),
                     csvEscape(r.roiNormString), csvEscape(r.promptPointString),
                     String.format(Locale.US, "%.2f", r.detectorConfidence),
@@ -103,10 +103,10 @@ internal object EvidenceReportBuilders {
     fun buildFixedPromptComparisonCsv(runs: List<BenchmarkRunEntity>): String {
         val sb = StringBuilder(
             "comparison_group_id,run_id,model_id,model_short,requested_backend,actual_backend," +
-                "is_cold_model,image_sha256,roi_norm,prompt_point_norm,model_init_ms,seg_pre_ms," +
-                "seg_inf_ms,seg_to_visible_ms,full_e2e_ms,pss_peak_mb,native_heap_peak_mb," +
+                "is_cold_model,image_sha256,roi_source,roi_confirmation_status,roi_norm,prompt_point_norm," +
+                "model_init_ms,seg_pre_ms,seg_inf_ms,seg_to_visible_ms,full_e2e_ms,pss_peak_mb,native_heap_peak_mb," +
                 "native_private_dirty_peak_mb,mask_area_ratio,largest_component_ratio," +
-                "prompt_containment,contour_closure,boundary_smoothness,status\n"
+                "prompt_containment,contour_closure,boundary_roughness,curvature_variation,compactness,boundary_smoothness,status\n"
         )
         runs.filter {
             it.isFixedManualPrompt || it.promptSource == PromptSource.FIXED_MANUAL_PROMPT.name ||
@@ -116,12 +116,15 @@ internal object EvidenceReportBuilders {
                 listOf(
                     r.comparisonGroupId, r.runId, r.modelId, r.modelShortCode,
                     r.requestedBackend, r.actualBackend, r.isColdModelRun, r.imageSha256,
+                    r.roiSource, r.roiConfirmationStatus,
                     csvEscape(r.roiNormString), csvEscape(r.promptPointString),
                     fmt2(r.modelInitMs), fmt2(r.segmentPreprocessMs), fmt2(r.segmentInferenceMs),
                     fmt2(r.segmentToContourVisibleMs), fmt2(r.fullTestE2eMs),
                     fmt2(r.appPssPeakMb), fmt2(r.nativeHeapPeakMb), fmt2(r.nativePrivateDirtyPeakMb),
                     fmt4(r.maskAreaRatio), fmt4(r.largestComponentRatio),
-                    r.promptContainment, r.contourClosure, fmt4(r.boundarySmoothness), r.status
+                    r.promptContainment, r.contourClosure,
+                    fmt4(r.boundaryRoughness), fmt4(r.curvatureVariation), fmt4(r.compactness), fmt4(r.boundarySmoothness),
+                    r.status
                 ).joinToString(",")
             ).append('\n')
         }
@@ -133,7 +136,8 @@ internal object EvidenceReportBuilders {
             "comparison_group_id,run_id,model_id,roi_geometry_mode,image_sha256,roi_norm," +
                 "prompt_point_norm,input_res,seg_pre_ms,seg_inf_ms,seg_to_visible_ms,pss_peak_mb," +
                 "mask_area_ratio,largest_component_ratio,prompt_containment,contour_closure," +
-                "boundary_smoothness,reference_iou,reference_dice,reference_boundary_f1,status\n"
+                "boundary_roughness,curvature_variation,compactness,boundary_smoothness," +
+                "reference_iou,reference_dice,reference_boundary_f1,status\n"
         )
         runs.filter {
             it.roiGeometryMode == RoiGeometryMode.C1_STRETCH.id ||
@@ -146,7 +150,8 @@ internal object EvidenceReportBuilders {
                     csvEscape(r.modelInputResolution), fmt2(r.segmentPreprocessMs),
                     fmt2(r.segmentInferenceMs), fmt2(r.segmentToContourVisibleMs),
                     fmt2(r.appPssPeakMb), fmt4(r.maskAreaRatio), fmt4(r.largestComponentRatio),
-                    r.promptContainment, r.contourClosure, fmt4(r.boundarySmoothness),
+                    r.promptContainment, r.contourClosure,
+                    fmt4(r.boundaryRoughness), fmt4(r.curvatureVariation), fmt4(r.compactness), fmt4(r.boundarySmoothness),
                     r.referenceIou?.let { fmt4(it) } ?: "",
                     r.referenceDice?.let { fmt4(it) } ?: "",
                     r.referenceBoundaryF1?.let { fmt4(it) } ?: "",
@@ -159,19 +164,21 @@ internal object EvidenceReportBuilders {
 
     fun buildSegmentationQualityCsv(runs: List<BenchmarkRunEntity>): String {
         val sb = StringBuilder(
-            "run_id,model_id,comparison_mode,roi_geometry_mode,matrix_category,image_sha256," +
-                "mask_sha256,mask_area_ratio,largest_component_ratio,prompt_containment," +
-                "contour_closure,boundary_smoothness,contour_points,reference_iou,reference_dice," +
-                "reference_boundary_f1,has_real_reference_mask,status\n"
+            "run_id,model_id,comparison_mode,roi_geometry_mode,matrix_category,roi_source,roi_confirmation_status," +
+                "image_sha256,mask_sha256,mask_area_ratio,largest_component_ratio,prompt_containment," +
+                "contour_closure,boundary_roughness,curvature_variation,compactness,boundary_smoothness," +
+                "contour_points,reference_iou,reference_dice,reference_boundary_f1,has_real_reference_mask,status\n"
         )
         runs.forEach { r ->
             val hasRef = r.referenceIou != null && r.referenceDice != null
             sb.append(
                 listOf(
                     r.runId, r.modelId, r.comparisonMode, r.roiGeometryMode,
-                    csvEscape(r.matrixCategory), r.imageSha256, r.maskSha256,
+                    csvEscape(r.matrixCategory), r.roiSource, r.roiConfirmationStatus,
+                    r.imageSha256, r.maskSha256,
                     fmt4(r.maskAreaRatio), fmt4(r.largestComponentRatio),
-                    r.promptContainment, r.contourClosure, fmt4(r.boundarySmoothness),
+                    r.promptContainment, r.contourClosure,
+                    fmt4(r.boundaryRoughness), fmt4(r.curvatureVariation), fmt4(r.compactness), fmt4(r.boundarySmoothness),
                     r.contourPointCount,
                     r.referenceIou?.let { fmt4(it) } ?: "",
                     r.referenceDice?.let { fmt4(it) } ?: "",
@@ -186,8 +193,11 @@ internal object EvidenceReportBuilders {
     fun buildTestMatrixCsv(rootDir: File, runs: List<BenchmarkRunEntity>): String {
         val sb = StringBuilder(
             "slot_id,category,image_source_type,image_display_name,image_sha256,image_w,image_h," +
-                "has_reference_mask,control_roi_norm,control_point_norm,fixed_runs_recorded,auto_runs_recorded\n"
+                "has_reference_mask,roi_verified_by_user,roi_confirmation_status,roi_source," +
+                "control_roi_norm,control_point_norm,matrix_admission_verdict,fixed_runs_recorded,auto_runs_recorded\n"
         )
+        val readiness = readJsonIfExists(File(rootDir, "test_matrix_readiness.json"))
+        val verdictTag = readiness?.optString("verdict_tag", "UNVERIFIED") ?: "UNVERIFIED"
         val matrixFile = File(rootDir, "test_matrix_slots.json")
         if (matrixFile.exists()) {
             try {
@@ -209,8 +219,12 @@ internal object EvidenceReportBuilders {
                             o.optInt("image_w"),
                             o.optInt("image_h"),
                             o.optBoolean("has_reference_mask"),
+                            o.optBoolean("roi_verified_by_user", false),
+                            o.optString("roi_confirmation_status", "ROI_UNVERIFIED"),
+                            o.optString("roi_source", "DEFAULT_UNVERIFIED_ROI"),
                             csvEscape(o.optString("control_roi_norm")),
                             csvEscape(o.optString("control_point_norm")),
+                            verdictTag,
                             fixedCount,
                             autoCount
                         ).joinToString(",")
@@ -225,7 +239,8 @@ internal object EvidenceReportBuilders {
     fun buildModelReleaseReportJson(
         exportedAtIso: String,
         runs: List<BenchmarkRunEntity>,
-        nativeAuditsByRun: Map<String, JSONObject>
+        nativeAuditsByRun: Map<String, JSONObject>,
+        ledgerSummaryJson: JSONObject? = null
     ): String {
         val byModel = runs.groupBy { it.modelId }
         val modelSummaries = JSONArray()
@@ -240,6 +255,7 @@ internal object EvidenceReportBuilders {
             val allSessionNull = releasedRuns.all { r ->
                 nativeAuditsByRun[r.runId]?.optBoolean("session_null_after_release", false) == true
             }
+            val latestAudit = list.lastOrNull()?.let { nativeAuditsByRun[it.runId] }
             modelSummaries.put(JSONObject().apply {
                 put("model_id", modelId)
                 put("total_runs", list.size)
@@ -247,6 +263,8 @@ internal object EvidenceReportBuilders {
                 put("avg_release_ms", avgReleaseMs)
                 put("avg_net_pss_delta_after_release_mb", avgNetPssDelta)
                 put("all_released_sessions_null", releasedRuns.isNotEmpty() && allSessionNull)
+                put("latest_session_lifecycle_id", list.lastOrNull()?.modelSessionLifecycleId ?: "NONE")
+                put("latest_ledger_sessions_alive", latestAudit?.optInt("ledger_sessions_alive", list.lastOrNull()?.ledgerSessionsAlive ?: 0) ?: 0)
             })
         }
 
@@ -256,6 +274,8 @@ internal object EvidenceReportBuilders {
             perRunArr.put(JSONObject().apply {
                 put("run_id", r.runId)
                 put("model_id", r.modelId)
+                put("model_session_lifecycle_id", r.modelSessionLifecycleId)
+                put("stability_session_id", r.stabilitySessionId)
                 put("is_cold_model_run", r.isColdModelRun)
                 put("status", r.status)
                 put("post_error_model_state", r.postErrorModelState)
@@ -267,12 +287,18 @@ internal object EvidenceReportBuilders {
                 put("release_called", audit?.optBoolean("release_called", r.modelReleaseMs > 0.0) ?: (r.modelReleaseMs > 0.0))
                 put("release_success", audit?.optBoolean("release_success", r.modelReleaseMs > 0.0) ?: (r.modelReleaseMs > 0.0))
                 put("session_null_after_release", audit?.optBoolean("session_null_after_release", false) ?: false)
+                put("ledger_sessions_created_total", audit?.optInt("ledger_sessions_created_total", 0) ?: 0)
+                put("ledger_sessions_closed_total", audit?.optInt("ledger_sessions_closed_total", 0) ?: 0)
+                put("ledger_sessions_alive", audit?.optInt("ledger_sessions_alive", r.ledgerSessionsAlive) ?: r.ledgerSessionsAlive)
             })
         }
 
         return JSONObject().apply {
             put("exported_at_utc", exportedAtIso)
             put("total_runs", runs.size)
+            if (ledgerSummaryJson != null) {
+                put("cross_run_ledger_summary", ledgerSummaryJson)
+            }
             put("model_release_summaries", modelSummaries)
             put("runs", perRunArr)
         }.toString(2)
@@ -282,27 +308,30 @@ internal object EvidenceReportBuilders {
         val sb = StringBuilder()
         sb.append(
             "run_id,created_at_ms,model_id,model_short,test_mode,comparison_mode,comparison_group_id," +
-                "roi_geometry_mode,matrix_category,is_cold_model,fixed_prompt,requested_backend,actual_backend," +
+                "matrix_admission_status,roi_geometry_mode,matrix_category,is_cold_model,fixed_prompt,requested_backend,actual_backend," +
                 "fallback,status,post_error_state,error_message,image_sha256,mask_sha256,image_w,image_h," +
-                "input_res,threads,detector_run_id,detector_status,prompt_source,roi_norm,prompt_point_norm," +
+                "input_res,threads,detector_run_id,detector_status,prompt_source,roi_source,roi_confirmation_status,roi_norm,prompt_point_norm," +
+                "model_session_lifecycle_id,stability_session_id,ledger_sessions_alive," +
                 "model_init_ms,decode_ms,detector_ms,prompt_gen_ms,seg_pre_ms,seg_inf_ms,enc_exec_ms," +
                 "enc_read_ms,dec_exec_ms,dec_read_ms,mask_post_ms,contour_ms,ui_draw_ms,seg_to_visible_ms," +
                 "full_e2e_ms,release_ms,java_heap_peak_mb,native_heap_peak_mb,pss_peak_mb," +
                 "native_private_dirty_peak_mb,total_private_dirty_peak_mb,battery_pct,battery_temp_c,thermal," +
                 "contour_pts,mask_area_ratio,largest_component_ratio,prompt_containment,contour_closure," +
-                "boundary_smoothness,reference_iou,reference_dice,reference_boundary_f1\n"
+                "boundary_roughness,curvature_variation,compactness,boundary_smoothness,reference_iou,reference_dice,reference_boundary_f1\n"
         )
         runs.forEach { r ->
             sb.append(
                 listOf(
                     r.runId, r.createdAtEpochMs, r.modelId, r.modelShortCode, r.testMode,
-                    r.comparisonMode, r.comparisonGroupId, r.roiGeometryMode, csvEscape(r.matrixCategory),
+                    r.comparisonMode, r.comparisonGroupId, r.matrixAdmissionStatus,
+                    r.roiGeometryMode, csvEscape(r.matrixCategory),
                     r.isColdModelRun, r.isFixedManualPrompt, r.requestedBackend, r.actualBackend,
                     r.fallbackOccurred, r.status, r.postErrorModelState, csvEscape(r.errorMessage ?: ""),
                     r.imageSha256, r.maskSha256, r.imageWidth, r.imageHeight,
                     csvEscape(r.modelInputResolution), csvEscape(r.threadConfig),
-                    r.detectorRunId, r.detectorStatus, r.promptSource,
+                    r.detectorRunId, r.detectorStatus, r.promptSource, r.roiSource, r.roiConfirmationStatus,
                     csvEscape(r.roiNormString), csvEscape(r.promptPointString),
+                    r.modelSessionLifecycleId, r.stabilitySessionId, r.ledgerSessionsAlive,
                     fmt2(r.modelInitMs), fmt2(r.preprocessDecodeMs), fmt2(r.detectorMs),
                     fmt2(r.promptGenerationMs), fmt2(r.segmentPreprocessMs), fmt2(r.segmentInferenceMs),
                     r.encoderExecMs?.let { fmt2(it) } ?: "",
@@ -315,7 +344,8 @@ internal object EvidenceReportBuilders {
                     fmt2(r.nativePrivateDirtyPeakMb), fmt2(r.totalPrivateDirtyPeakMb),
                     r.batteryLevelPct, r.batteryTempCelsius, r.thermalStatus,
                     r.contourPointCount, fmt4(r.maskAreaRatio), fmt4(r.largestComponentRatio),
-                    r.promptContainment, r.contourClosure, fmt4(r.boundarySmoothness),
+                    r.promptContainment, r.contourClosure,
+                    fmt4(r.boundaryRoughness), fmt4(r.curvatureVariation), fmt4(r.compactness), fmt4(r.boundarySmoothness),
                     r.referenceIou?.let { fmt4(it) } ?: "",
                     r.referenceDice?.let { fmt4(it) } ?: "",
                     r.referenceBoundaryF1?.let { fmt4(it) } ?: ""

@@ -79,8 +79,12 @@ import com.example.benchmark.core.ModelRegistry
 import com.example.benchmark.core.RunStatus
 import com.example.data.BenchmarkRunEntity
 import com.example.data.ModelAggregateStats
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
+import com.example.benchmark.core.MatrixAdmissionStatus
+import com.example.benchmark.core.MatrixReadinessReport
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -438,14 +442,20 @@ fun ContourResultDisplayCard(
                     )
                 }
                 val refInfo = if (e.referenceIou != null && e.referenceDice != null) {
-                    "IoU:${String.format(Locale.US, "%.3f", e.referenceIou)} · Dice:${String.format(Locale.US, "%.3f", e.referenceDice)}"
+                    val f1Part = e.referenceBoundaryF1?.let { " · F1:${String.format(Locale.US, "%.3f", it)}" } ?: ""
+                    "IoU:${String.format(Locale.US, "%.3f", e.referenceIou)} · Dice:${String.format(Locale.US, "%.3f", e.referenceDice)}$f1Part"
                 } else {
                     "参考Mask: 无"
                 }
                 Text(
-                    text = "提示包含:${if (e.promptContainment) "YES" else "NO"} · 轮廓闭合:${if (e.contourClosure) "YES" else "NO"} · 平滑度:${String.format(Locale.US, "%.2f", e.boundarySmoothness)} · $refInfo",
+                    text = "ROI:${e.roiConfirmationStatus} · 包含:${if (e.promptContainment) "YES" else "NO"} · 闭合:${if (e.contourClosure) "YES" else "NO"} · $refInfo",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Roughness:${String.format(Locale.US, "%.2f", e.boundaryRoughness)} · Curvature:${String.format(Locale.US, "%.2f", e.curvatureVariation)} · Compactness:${String.format(Locale.US, "%.2f", e.compactness)} · Smoothness:${String.format(Locale.US, "%.2f", e.boundarySmoothness)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -584,7 +594,12 @@ fun TelemetryDashboardCard(entity: BenchmarkRunEntity) {
                 )
             }
             Text(
-                text = "协议: ${entity.comparisonMode} · Detector: ${entity.detectorStatus.ifBlank { entity.promptSource }} · 几何: ${entity.roiGeometryMode} · 健康态: ${entity.postErrorModelState}",
+                text = "协议:${entity.comparisonMode} · ROI:${entity.roiSource}/${entity.roiConfirmationStatus} · 矩阵:${entity.matrixAdmissionStatus}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "Detector:${entity.detectorStatus.ifBlank { entity.promptSource }} · 几何:${entity.roiGeometryMode} · 生命周期:${entity.modelSessionLifecycleId} (Alive=${entity.ledgerSessionsAlive}) · 健康:${entity.postErrorModelState}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -821,12 +836,34 @@ fun ModelRegistryBottomSheet(onDismiss: () -> Unit) {
 @Composable
 fun TestMatrixBottomSheet(
     slots: List<MatrixSlotItem>,
+    readiness: MatrixReadinessReport,
     onPickSlotPhoto: (String) -> Unit,
+    onEditSlotRoi: (String) -> Unit,
     onPickBatchFill: () -> Unit,
     onSeedSampleSlots: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val assignedCount = slots.count { it.image != null }
+    val bannerContainer = when (readiness.admissionStatus) {
+        MatrixAdmissionStatus.FULL_MATRIX -> if (readiness.fullMatrixPassEligible) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.primaryContainer
+        }
+        MatrixAdmissionStatus.PARTIAL_MATRIX -> MaterialTheme.colorScheme.primaryContainer
+        MatrixAdmissionStatus.EMPTY_FORBIDDEN,
+        MatrixAdmissionStatus.DUPLICATE_SHA_FORBIDDEN -> MaterialTheme.colorScheme.errorContainer
+    }
+    val bannerContent = when (readiness.admissionStatus) {
+        MatrixAdmissionStatus.FULL_MATRIX -> if (readiness.fullMatrixPassEligible) {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        } else {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        }
+        MatrixAdmissionStatus.PARTIAL_MATRIX -> MaterialTheme.colorScheme.onPrimaryContainer
+        MatrixAdmissionStatus.EMPTY_FORBIDDEN,
+        MatrixAdmissionStatus.DUPLICATE_SHA_FORBIDDEN -> MaterialTheme.colorScheme.onErrorContainer
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         LazyColumn(
             modifier = Modifier
@@ -836,14 +873,40 @@ fun TestMatrixBottomSheet(
         ) {
             item {
                 Text(
-                    text = "5类测试矩阵配置 ($assignedCount/${slots.size} 槽位已就绪)",
+                    text = "5类测试矩阵配置 (${readiness.assignedSlots}/${readiness.totalSlots} 槽位 · ${readiness.admissionStatus.label})",
                     style = MaterialTheme.typography.titleLarge
                 )
                 Text(
-                    text = "每类场景提供2个固定槽位（建议从相册选取真实钓鱼照片）；支持固定提示对照 (1冷+2热) 与自动检测对照。",
+                    text = "每类 2 个槽位；必须使用 10 张唯一相册图片并人工确认 ROI 后才允许标记 FULL_MATRIX_PASS。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(modifier = Modifier.height(6.dp))
+                Surface(
+                    color = bannerContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = "准入状态: ${readiness.admissionStatus.label} (${readiness.verdictTag}) · 唯一SHA: ${readiness.uniqueShaCount}/${readiness.totalSlots}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = bannerContent
+                        )
+                        Text(
+                            text = "来源统计: 相册 ${readiness.customGalleryCount} · 示例 ${readiness.bundledSampleCount} · 已确认ROI ${readiness.verifiedRoiCount}/${readiness.assignedSlots}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = bannerContent
+                        )
+                        if (readiness.blockingReason != null) {
+                            Text(
+                                text = readiness.blockingReason,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = bannerContent
+                            )
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -859,7 +922,7 @@ fun TestMatrixBottomSheet(
                         onClick = onSeedSampleSlots,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("内置示例填充")
+                        Text("示例填充(2/10)")
                     }
                 }
             }
@@ -870,29 +933,65 @@ fun TestMatrixBottomSheet(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${slot.category.label} · ${slot.slotId.takeLast(1)}",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = slot.image?.let {
+                                        "${it.displayName} (${it.width}×${it.height} · ${slot.imageSourceType})"
+                                    } ?: "未指派图片",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (slot.image != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (slot.image != null) {
+                                StatusBadge(
+                                    text = slot.roiConfirmationStatus,
+                                    container = if (slot.roiVerifiedByUser) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.errorContainer,
+                                    content = if (slot.roiVerifiedByUser) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+
+                        if (slot.image != null) {
+                            val r = slot.controlRoiNorm
                             Text(
-                                text = "${slot.category.label} · ${slot.slotId.takeLast(1)}",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = slot.image?.let {
-                                    "${it.displayName} (${it.width}×${it.height} · ${slot.imageSourceType})"
-                                } ?: "未指派图片",
+                                text = "ROI:[${String.format(Locale.US, "%.2f,%.2f,%.2f,%.2f", r.left, r.top, r.right, r.bottom)}] · Pt:(${String.format(Locale.US, "%.2f,%.2f", slot.controlPointNorm.first, slot.controlPointNorm.second)}) · 来源:${slot.roiSource}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (slot.image != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        OutlinedButton(onClick = { onPickSlotPhoto(slot.slotId) }) {
-                            Text(if (slot.image == null) "选图" else "更换")
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onPickSlotPhoto(slot.slotId) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(if (slot.image == null) "选图" else "更换图片")
+                            }
+                            if (slot.image != null) {
+                                Button(
+                                    onClick = { onEditSlotRoi(slot.slotId) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("edit_roi_${slot.slotId}")
+                                ) {
+                                    Text("调ROI/确认")
+                                }
+                            }
                         }
                     }
                 }
@@ -900,6 +999,65 @@ fun TestMatrixBottomSheet(
             item { Spacer(modifier = Modifier.height(24.dp)) }
         }
     }
+}
+
+@Composable
+fun MatrixSlotRoiEditorDialog(
+    slot: MatrixSlotItem,
+    onSaveAndConfirm: (RectF, Pair<Float, Float>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val img = slot.image ?: return
+    var draftRoi by remember(slot.slotId, img.sha256) { mutableStateOf(RectF(slot.controlRoiNorm)) }
+    var draftPt by remember(slot.slotId, img.sha256) { mutableStateOf(slot.controlPointNorm) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "人工确认 ROI · ${slot.slotId}",
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "${img.displayName} — 拖动框选鱼体外接 ROI，点击设置正向提示点，确认后三模型将严格共享该坐标。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                InteractiveImagePreviewBox(
+                    bitmap = img.bitmap,
+                    fixedPromptEnabled = true,
+                    manualPointNorm = draftPt,
+                    manualRoiNorm = draftRoi,
+                    onPointTapped = { nx, ny -> draftPt = Pair(nx, ny) },
+                    onRoiDragged = { roi ->
+                        draftRoi = RectF(roi)
+                        draftPt = Pair(roi.centerX(), roi.centerY())
+                    }
+                )
+                Text(
+                    text = "当前框:[${String.format(Locale.US, "%.2f,%.2f,%.2f,%.2f", draftRoi.left, draftRoi.top, draftRoi.right, draftRoi.bottom)}] · 点:(${String.format(Locale.US, "%.2f,%.2f", draftPt.first, draftPt.second)})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSaveAndConfirm(draftRoi, draftPt) },
+                modifier = Modifier.testTag("save_slot_roi_button")
+            ) {
+                Text("保存并确认 ROI")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
 }
 
 @Composable

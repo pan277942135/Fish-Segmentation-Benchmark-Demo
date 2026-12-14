@@ -160,7 +160,10 @@ class ExampleRobolectricTest {
                 "full_stacktrace.txt",
                 "bitmap_lifecycle.csv",
                 "native_resource_lifecycle.csv",
+                "resource_ledger_events.json",
+                "resource_ledger_events.csv",
                 "model_release_report.json",
+                "test_matrix_readiness.json",
                 "detector_comparison.csv",
                 "fixed_prompt_comparison.csv",
                 "memory_stability.csv",
@@ -171,6 +174,9 @@ class ExampleRobolectricTest {
             ).forEach { entry ->
                 assertNotNull("Missing ZIP entry $entry", zf.getEntry("FishSeg_Benchmark_Evidence/$entry"))
             }
+            val manifestText = zf.getInputStream(zf.getEntry("FishSeg_Benchmark_Evidence/manifest.json"))
+                .bufferedReader().readText()
+            assertTrue(manifestText.contains("REAL_MEDIAPIPE_RUNTIME_PENDING_DEVICE"))
         }
     }
 

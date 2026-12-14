@@ -83,28 +83,28 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
         }
 
         try {
-            val opts = createSessionOptions(threads, enableNnapi = useNnapi, nativeCounter = nativeCounter)
+            val (opts, optsId) = createSessionOptions(threads, enableNnapi = useNnapi, nativeCounter = nativeCounter)
             try {
                 currentBackendLabel = if (useNnapi) "ORT_NNAPI" else "ORT_CPU"
                 session = env.createSession(modelFile.absolutePath, opts).also {
-                    nativeCounter?.sessionsCreated?.incrementAndGet()
+                    nativeCounter?.onSessionCreated("U2NetP ($currentBackendLabel)")
                 }
             } finally {
-                closeSessionOptions(opts, nativeCounter)
+                closeSessionOptions(opts, optsId, nativeCounter)
             }
         } catch (t: Throwable) {
             if (useNnapi) {
                 fallbackOccurred = true
                 fallbackReason = "NNAPI failed (${t.message}); fell back to ORT CPU."
                 closeSessionOnly(nativeCounter)
-                val cpuOpts = createSessionOptions(threads, enableNnapi = false, nativeCounter = nativeCounter)
+                val (cpuOpts, cpuOptsId) = createSessionOptions(threads, enableNnapi = false, nativeCounter = nativeCounter)
                 try {
                     currentBackendLabel = "ORT_CPU_FALLBACK"
                     session = env.createSession(modelFile.absolutePath, cpuOpts).also {
-                        nativeCounter?.sessionsCreated?.incrementAndGet()
+                        nativeCounter?.onSessionCreated("U2NetP fallback CPU")
                     }
                 } finally {
-                    closeSessionOptions(cpuOpts, nativeCounter)
+                    closeSessionOptions(cpuOpts, cpuOptsId, nativeCounter)
                 }
             } else {
                 closeSessionOnly(nativeCounter)
@@ -127,22 +127,27 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
         threads: Int,
         enableNnapi: Boolean,
         nativeCounter: NativeResourceCounter?
-    ): OrtSession.SessionOptions {
-        nativeCounter?.sessionOptionsCreated?.incrementAndGet()
-        return OrtSession.SessionOptions().apply {
+    ): Pair<OrtSession.SessionOptions, String?> {
+        val id = nativeCounter?.onSessionOptionsCreated("U2NetP SessionOptions(threads=$threads, nnapi=$enableNnapi)")
+        val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             if (enableNnapi) {
                 addNnapi()
             }
         }
+        return opts to id
     }
 
-    private fun closeSessionOptions(opts: OrtSession.SessionOptions?, nativeCounter: NativeResourceCounter?) {
+    private fun closeSessionOptions(
+        opts: OrtSession.SessionOptions?,
+        optsId: String?,
+        nativeCounter: NativeResourceCounter?
+    ) {
         if (opts == null) return
         try {
             opts.close()
-            nativeCounter?.sessionOptionsClosed?.incrementAndGet()
+            nativeCounter?.onSessionOptionsClosed(optsId)
         } catch (_: Throwable) {
         }
     }
@@ -177,17 +182,26 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
             val origW = src.width
             val origH = src.height
             val roi = request.detectorResult.expandedRoiNorm
+            val plan = LetterboxRoiTransform.computePlan(
+                origWidth = origW,
+                origHeight = origH,
+                roiLeftNorm = roi.left,
+                roiTopNorm = roi.top,
+                roiRightNorm = roi.right,
+                roiBottomNorm = roi.bottom,
+                modelInputSize = inputSize
+            )
 
-            val rx = (roi.left * origW).toInt().coerceIn(0, origW - 2)
-            val ry = (roi.top * origH).toInt().coerceIn(0, origH - 2)
-            val rw = ((roi.right * origW).roundToInt() - rx).coerceIn(2, origW - rx)
-            val rh = ((roi.bottom * origH).roundToInt() - ry).coerceIn(2, origH - ry)
+            val rx = plan.roiPxLeft
+            val ry = plan.roiPxTop
+            val rw = plan.roiPxWidth
+            val rh = plan.roiPxHeight
 
             val pixels = IntArray(inputSize * inputSize)
-            var padLeft = 0
-            var padTop = 0
-            var validW = inputSize
-            var validH = inputSize
+            val padLeft = plan.padLeft
+            val padTop = plan.padTop
+            val validW = plan.validWidth
+            val validH = plan.validHeight
 
             var cropped: Bitmap? = null
             var scaledOrResized: Bitmap? = null
@@ -196,7 +210,7 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
             try {
                 cropped = Bitmap.createBitmap(src, rx, ry, rw, rh)
                 if (cropped !== src) {
-                    counter?.tempBitmapsCreated?.incrementAndGet()
+                    counter?.onTempBitmapCreated(cropped, "U2NetP ROI crop ${rw}x${rh}")
                     tracker?.record(
                         stage = "MODEL_C_PRE",
                         owner = "U2NetPModel",
@@ -208,18 +222,12 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
                 }
 
                 if (geomMode == RoiGeometryMode.C2_LETTERBOX) {
-                    val scale = min(inputSize.toFloat() / rw.toFloat(), inputSize.toFloat() / rh.toFloat())
-                    validW = (rw * scale).roundToInt().coerceIn(1, inputSize)
-                    validH = (rh * scale).roundToInt().coerceIn(1, inputSize)
-                    padLeft = (inputSize - validW) / 2
-                    padTop = (inputSize - validH) / 2
-
                     scaledOrResized = Bitmap.createScaledBitmap(cropped, validW, validH, true)
                     if (scaledOrResized !== cropped && scaledOrResized !== src) {
-                        counter?.tempBitmapsCreated?.incrementAndGet()
+                        counter?.onTempBitmapCreated(scaledOrResized, "U2NetP letterbox scaled ${validW}x${validH}")
                     }
                     letterboxBmp = Bitmap.createBitmap(inputSize, inputSize, Bitmap.Config.ARGB_8888)
-                    counter?.tempBitmapsCreated?.incrementAndGet()
+                    counter?.onTempBitmapCreated(letterboxBmp, "U2NetP letterbox canvas 320x320")
                     tracker?.record(
                         stage = "MODEL_C_PRE",
                         owner = "U2NetPModel",
@@ -236,7 +244,7 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
                 } else {
                     scaledOrResized = Bitmap.createScaledBitmap(cropped, inputSize, inputSize, true)
                     if (scaledOrResized !== cropped && scaledOrResized !== src) {
-                        counter?.tempBitmapsCreated?.incrementAndGet()
+                        counter?.onTempBitmapCreated(scaledOrResized, "U2NetP stretch 320x320")
                     }
                     scaledOrResized.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
                 }
@@ -270,18 +278,20 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
 
             val inputName = activeSession.inputNames.firstOrNull() ?: "input.1"
             var inputTensor: OnnxTensor? = null
+            var inputTensorId: String? = null
             var result: OrtSession.Result? = null
+            var resultId: String? = null
             try {
                 inputTensor = OnnxTensor.createTensor(
                     env,
                     FloatBuffer.wrap(inputArr),
                     longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong())
-                ).also { counter?.inputTensorsCreated?.incrementAndGet() }
+                ).also { inputTensorId = counter?.onTensorCreated("U2NetP inputTensor") }
                 val tPreEnd = SystemClock.elapsedRealtimeNanos()
 
                 val tInfStart = SystemClock.elapsedRealtimeNanos()
                 result = activeSession.run(mapOf(inputName to inputTensor)).also {
-                    counter?.resultObjectsCreated?.incrementAndGet()
+                    resultId = counter?.onResultCreated("U2NetP result")
                 }
                 val outTensor = result.get(0) as OnnxTensor
                 val buf = outTensor.floatBuffer
@@ -301,46 +311,11 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
                 }
 
                 // Inverse-map either full 320x320 (C1_STRETCH) or cropped letterbox region (C2_LETTERBOX) back onto full canvas
-                val canvasMax = 512f
-                val canvasScale = min(1f, canvasMax / max(origW, origH).toFloat())
-                val canvasW = (origW * canvasScale).roundToInt().coerceAtLeast(32)
-                val canvasH = (origH * canvasScale).roundToInt().coerceAtLeast(32)
-                val fullCanvas = FloatArray(canvasW * canvasH)
-
-                val dstX0 = (roi.left * canvasW).roundToInt().coerceIn(0, canvasW - 1)
-                val dstY0 = (roi.top * canvasH).roundToInt().coerceIn(0, canvasH - 1)
-                val dstX1 = (roi.right * canvasW).roundToInt().coerceIn(dstX0 + 1, canvasW)
-                val dstY1 = (roi.bottom * canvasH).roundToInt().coerceIn(dstY0 + 1, canvasH)
-                val dstRoiW = (dstX1 - dstX0).coerceAtLeast(1)
-                val dstRoiH = (dstY1 - dstY0).coerceAtLeast(1)
-
-                val srcXMin = if (geomMode == RoiGeometryMode.C2_LETTERBOX) padLeft else 0
-                val srcYMin = if (geomMode == RoiGeometryMode.C2_LETTERBOX) padTop else 0
-                val srcValidW = if (geomMode == RoiGeometryMode.C2_LETTERBOX) validW else inputSize
-                val srcValidH = if (geomMode == RoiGeometryMode.C2_LETTERBOX) validH else inputSize
-
-                for (y in 0 until dstRoiH) {
-                    val localY = ((y + 0.5f) * srcValidH / dstRoiH - 0.5f).coerceIn(0f, (srcValidH - 1).toFloat())
-                    val syAbs = (srcYMin + localY).coerceIn(0f, (inputSize - 1).toFloat())
-                    val sy0 = syAbs.toInt()
-                    val sy1 = min(sy0 + 1, srcYMin + srcValidH - 1).coerceIn(0, inputSize - 1)
-                    val wy = syAbs - sy0
-                    val dstRow = (dstY0 + y) * canvasW
-                    for (x in 0 until dstRoiW) {
-                        val localX = ((x + 0.5f) * srcValidW / dstRoiW - 0.5f).coerceIn(0f, (srcValidW - 1).toFloat())
-                        val sxAbs = (srcXMin + localX).coerceIn(0f, (inputSize - 1).toFloat())
-                        val sx0 = sxAbs.toInt()
-                        val sx1 = min(sx0 + 1, srcXMin + srcValidW - 1).coerceIn(0, inputSize - 1)
-                        val wx = sxAbs - sx0
-                        val v00 = roiProbs320[sy0 * inputSize + sx0]
-                        val v10 = roiProbs320[sy0 * inputSize + sx1]
-                        val v01 = roiProbs320[sy1 * inputSize + sx0]
-                        val v11 = roiProbs320[sy1 * inputSize + sx1]
-                        val top = v00 + (v10 - v00) * wx
-                        val bot = v01 + (v11 - v01) * wx
-                        fullCanvas[dstRow + dstX0 + x] = top + (bot - top) * wy
-                    }
-                }
+                val fullCanvas = LetterboxRoiTransform.inverseMapToCanvas(
+                    modelProbs = roiProbs320,
+                    plan = plan,
+                    isLetterbox = geomMode == RoiGeometryMode.C2_LETTERBOX
+                )
                 val tInfEnd = SystemClock.elapsedRealtimeNanos()
 
                 val resSummary = if (geomMode == RoiGeometryMode.C2_LETTERBOX) {
@@ -350,8 +325,8 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
                 }
 
                 RawSegmentationResult(
-                    probMaskWidth = canvasW,
-                    probMaskHeight = canvasH,
+                    probMaskWidth = plan.canvasWidth,
+                    probMaskHeight = plan.canvasHeight,
                     probabilities = fullCanvas,
                     actualBackend = currentBackendLabel,
                     fallbackOccurred = fallbackOccurred,
@@ -369,14 +344,14 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
                 result?.let {
                     try {
                         it.close()
-                        counter?.resultObjectsClosed?.incrementAndGet()
+                        counter?.onResultClosed(resultId)
                     } catch (_: Throwable) {
                     }
                 }
                 inputTensor?.let {
                     try {
                         it.close()
-                        counter?.inputTensorsClosed?.incrementAndGet()
+                        counter?.onTensorClosed(inputTensorId)
                     } catch (_: Throwable) {
                     }
                 }
@@ -394,12 +369,16 @@ class U2NetPModel(private val context: Context) : FishSegmentationModel {
     }
 
     private fun closeSessionOnly(nativeCounter: NativeResourceCounter?) {
+        var closedCount = 0
         session?.let {
             try {
                 it.close()
-                nativeCounter?.sessionsClosed?.incrementAndGet()
+                closedCount++
             } catch (_: Throwable) {
             }
+        }
+        if (closedCount > 0) {
+            nativeCounter?.onAllModelSessionsClosed(closedCount, "U2NetP session closed")
         }
         session = null
     }

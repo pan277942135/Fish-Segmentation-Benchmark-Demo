@@ -56,11 +56,14 @@ class BenchmarkOrchestrator internal constructor(
     )
 
     private val executionMutex = Mutex()
+    val resourceLedger = NativeResourceLedger()
 
     private var currentlyLoadedModel: CandidateModel? = null
     private var currentlyLoadedBackend: InferenceBackend? = null
 
     fun loadedModel(): CandidateModel? = currentlyLoadedModel
+
+    fun getLedgerSnapshot(): List<NativeResourceLedgerEvent> = resourceLedger.snapshotEvents()
 
     suspend fun detectAutoShared(image: LoadedImageInput): DetectorResult =
         detectorEngine.detectAutoOnce(image.bitmap, sharedAcrossModels = true)
@@ -68,16 +71,26 @@ class BenchmarkOrchestrator internal constructor(
     fun buildFixedControlPrompt(
         pointNorm: Pair<Float, Float>?,
         roiNorm: RectF?,
+        roiVerifiedByUser: Boolean = false,
         sharedAcrossModels: Boolean = true
     ): DetectorResult = detectorEngine.buildFixedControlPrompt(
         fixedManualPointNorm = pointNorm,
         fixedManualRoiNorm = roiNorm,
+        roiVerifiedByUser = roiVerifiedByUser,
         sharedAcrossModels = sharedAcrossModels
     )
 
-    suspend fun releaseActiveModel(): Pair<Double, MemorySample?> = executionMutex.withLock {
+    suspend fun releaseActiveModel(
+        releasedRunId: String = "MANUAL_RELEASE",
+        stabilitySessionId: String = ""
+    ): Pair<Double, MemorySample?> = executionMutex.withLock {
         val active = currentlyLoadedModel ?: return@withLock 0.0 to null
-        val counter = NativeResourceCounter()
+        val counter = NativeResourceCounter(
+            ledger = resourceLedger,
+            model = active,
+            runId = releasedRunId,
+            stabilitySessionId = stabilitySessionId
+        )
         val releaseMs = engines.getValue(active).release(counter)
         currentlyLoadedModel = null
         currentlyLoadedBackend = null
@@ -94,9 +107,12 @@ class BenchmarkOrchestrator internal constructor(
         comparisonGroupId: String = "",
         fixedManualPointNorm: Pair<Float, Float>? = null,
         fixedManualRoiNorm: RectF? = null,
+        roiVerifiedByUser: Boolean = false,
         precomputedDetectorResult: DetectorResult? = null,
         roiGeometryMode: RoiGeometryMode = if (targetModel == CandidateModel.MODEL_C_U2NETP) RoiGeometryMode.C1_STRETCH else RoiGeometryMode.NA,
         matrixCategory: String = "",
+        matrixAdmissionStatus: String = "SINGLE_RUN",
+        stabilitySessionId: String = "",
         referenceMask: ReferenceMaskInput? = null,
         cpuThreads: Int = 4,
         timeoutMs: Long = 30_000L,
@@ -105,7 +121,12 @@ class BenchmarkOrchestrator internal constructor(
         val t00Ns = telemetry.nowNs()
         val runId = buildRunId(targetModel)
         val bitmapTracker = BitmapLifecycleTracker(runId, targetModel.id, t00Ns)
-        val nativeCounter = NativeResourceCounter()
+        val nativeCounter = NativeResourceCounter(
+            ledger = resourceLedger,
+            model = targetModel,
+            runId = runId,
+            stabilitySessionId = stabilitySessionId
+        )
         val (batteryPct, batteryTemp, thermalStatus) = telemetry.readBatteryAndThermal()
         val allSamples = mutableListOf<MemorySample>()
 
@@ -115,7 +136,17 @@ class BenchmarkOrchestrator internal constructor(
         // Release any other model (strictly single model in memory), or release self in COLD mode
         val loaded = currentlyLoadedModel
         if (loaded != null && (loaded != targetModel || testMode == TestMode.COLD || currentlyLoadedBackend != requestedBackend)) {
-            engines.getValue(loaded).release(nativeCounter)
+            val prevCounter = if (loaded == targetModel) {
+                nativeCounter
+            } else {
+                NativeResourceCounter(
+                    ledger = resourceLedger,
+                    model = loaded,
+                    runId = runId,
+                    stabilitySessionId = stabilitySessionId
+                )
+            }
+            engines.getValue(loaded).release(prevCounter)
             currentlyLoadedModel = null
             currentlyLoadedBackend = null
         }
@@ -180,6 +211,7 @@ class BenchmarkOrchestrator internal constructor(
             detectorEngine.buildFixedControlPrompt(
                 fixedManualPointNorm = fixedManualPointNorm,
                 fixedManualRoiNorm = fixedManualRoiNorm,
+                roiVerifiedByUser = roiVerifiedByUser,
                 sharedAcrossModels = false
             )
         } else {
@@ -204,6 +236,7 @@ class BenchmarkOrchestrator internal constructor(
                 testMode = testMode,
                 comparisonMode = comparisonMode,
                 comparisonGroupId = comparisonGroupId,
+                matrixAdmissionStatus = matrixAdmissionStatus,
                 roiGeometryMode = roiGeometryMode,
                 matrixCategory = matrixCategory,
                 requestedBackend = requestedBackend,
@@ -253,6 +286,7 @@ class BenchmarkOrchestrator internal constructor(
                 qualityMetrics = null,
                 bitmapEvents = bitmapTracker.snapshot(),
                 nativeAudit = audit,
+                ledgerEventsSnapshot = resourceLedger.snapshotEvents(),
                 originalMaskBitmap = null,
                 processedMaskBitmap = null,
                 overlayBitmap = null,
@@ -411,6 +445,7 @@ class BenchmarkOrchestrator internal constructor(
             testMode = testMode,
             comparisonMode = comparisonMode,
             comparisonGroupId = comparisonGroupId,
+            matrixAdmissionStatus = matrixAdmissionStatus,
             roiGeometryMode = segResult?.roiGeometryMode ?: roiGeometryMode,
             matrixCategory = matrixCategory,
             requestedBackend = requestedBackend,
@@ -465,6 +500,7 @@ class BenchmarkOrchestrator internal constructor(
             qualityMetrics = qualityMetrics,
             bitmapEvents = bitmapTracker.snapshot(),
             nativeAudit = audit,
+            ledgerEventsSnapshot = resourceLedger.snapshotEvents(),
             originalMaskBitmap = origMaskBmp,
             processedMaskBitmap = procMaskBmp,
             overlayBitmap = overlayBmp,
@@ -484,10 +520,16 @@ class BenchmarkOrchestrator internal constructor(
         requestedBackend: InferenceBackend,
         fixedPointNorm: Pair<Float, Float>?,
         fixedRoiNorm: RectF?,
+        roiVerifiedByUser: Boolean = false,
         cpuThreads: Int,
         onStepArtifact: suspend (BenchmarkRunArtifacts, MemoryStabilityRoundRecord) -> Unit
     ) {
-        val controlPrompt = buildFixedControlPrompt(fixedPointNorm, fixedRoiNorm, sharedAcrossModels = true)
+        val controlPrompt = buildFixedControlPrompt(
+            pointNorm = fixedPointNorm,
+            roiNorm = fixedRoiNorm,
+            roiVerifiedByUser = roiVerifiedByUser,
+            sharedAcrossModels = true
+        )
         val groupId = "${stabilitySessionId}_r${roundIndex}"
         var stepCounter = 0
 
@@ -500,7 +542,10 @@ class BenchmarkOrchestrator internal constructor(
                 requestedBackend = requestedBackend,
                 comparisonMode = TestMode.MEMORY_STABILITY.id,
                 comparisonGroupId = groupId,
+                roiVerifiedByUser = roiVerifiedByUser,
                 precomputedDetectorResult = controlPrompt,
+                matrixAdmissionStatus = "MEMORY_STABILITY",
+                stabilitySessionId = stabilitySessionId,
                 cpuThreads = cpuThreads,
                 forceReleaseAfterRun = releaseAfter
             )

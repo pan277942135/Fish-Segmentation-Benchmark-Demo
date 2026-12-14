@@ -6,10 +6,12 @@ import android.net.Uri
 import android.os.Build
 import com.example.BuildConfig
 import com.example.benchmark.core.BenchmarkRunArtifacts
+import com.example.benchmark.core.MatrixAdmissionEvaluator
 import com.example.benchmark.core.MatrixSlotItem
 import com.example.benchmark.core.MemorySample
 import com.example.benchmark.core.MemoryStabilityRoundRecord
 import com.example.benchmark.core.ModelRegistry
+import com.example.benchmark.core.NativeResourceLedgerEvent
 import com.example.benchmark.core.RunStatus
 import com.example.data.BenchmarkRunEntity
 import com.example.data.ModelAggregateStats
@@ -49,6 +51,24 @@ class EvidenceDiskStore(private val context: Context) {
 
     suspend fun persistTestMatrixMetadata(slots: List<MatrixSlotItem>) =
         withContext(Dispatchers.IO) {
+            val readiness = MatrixAdmissionEvaluator.evaluate(slots)
+            val readinessJson = JSONObject().apply {
+                put("admission_status", readiness.admissionStatus.label)
+                put("assigned_slots", readiness.assignedSlots)
+                put("total_slots", readiness.totalSlots)
+                put("unique_sha_count", readiness.uniqueShaCount)
+                put("duplicate_shas", JSONArray(readiness.duplicateShas))
+                put("custom_gallery_count", readiness.customGalleryCount)
+                put("bundled_sample_count", readiness.bundledSampleCount)
+                put("all_categories_covered", readiness.allCategoriesCovered)
+                put("verified_roi_count", readiness.verifiedRoiCount)
+                put("unverified_roi_count", readiness.unverifiedRoiCount)
+                put("full_matrix_pass_eligible", readiness.fullMatrixPassEligible)
+                put("verdict_tag", readiness.verdictTag)
+                put("blocking_reason", readiness.blockingReason ?: "")
+            }
+            File(rootDir, "test_matrix_readiness.json").writeText(readinessJson.toString(2))
+
             val arr = JSONArray()
             slots.forEach { slot ->
                 val img = slot.image
@@ -61,6 +81,9 @@ class EvidenceDiskStore(private val context: Context) {
                     put("image_w", img?.width ?: 0)
                     put("image_h", img?.height ?: 0)
                     put("has_reference_mask", slot.referenceMaskBinary != null)
+                    put("roi_verified_by_user", slot.roiVerifiedByUser)
+                    put("roi_confirmation_status", slot.roiConfirmationStatus)
+                    put("roi_source", slot.roiSource)
                     put(
                         "control_roi_norm",
                         String.format(
@@ -85,6 +108,59 @@ class EvidenceDiskStore(private val context: Context) {
             }
             File(rootDir, "test_matrix_slots.json").writeText(arr.toString(2))
         }
+
+    fun persistLedgerSnapshotSync(events: List<NativeResourceLedgerEvent>) {
+        if (events.isEmpty()) return
+        val sessionsCreated = events.count { it.resourceType == "SESSION" }
+        val sessionsClosed = events.count { it.resourceType == "SESSION" && it.currentState != "ALIVE" }
+        val optionsCreated = events.count { it.resourceType == "SESSION_OPTIONS" }
+        val optionsClosed = events.count { it.resourceType == "SESSION_OPTIONS" && it.currentState != "ALIVE" }
+        val tensorsCreated = events.count { it.resourceType == "TENSOR" }
+        val tensorsClosed = events.count { it.resourceType == "TENSOR" && it.currentState != "ALIVE" }
+        val resultsCreated = events.count { it.resourceType == "RESULT" }
+        val resultsClosed = events.count { it.resourceType == "RESULT" && it.currentState != "ALIVE" }
+        val bitmapsCreated = events.count { it.resourceType == "BITMAP" }
+        val bitmapsRecycled = events.count { it.resourceType == "BITMAP" && it.currentState != "ALIVE" }
+
+        val summary = JSONObject().apply {
+            put("sessions_created_total", sessionsCreated)
+            put("sessions_closed_total", sessionsClosed)
+            put("sessions_alive", (sessionsCreated - sessionsClosed).coerceAtLeast(0))
+            put("session_options_created_total", optionsCreated)
+            put("session_options_closed_total", optionsClosed)
+            put("session_options_alive", (optionsCreated - optionsClosed).coerceAtLeast(0))
+            put("tensors_created_total", tensorsCreated)
+            put("tensors_closed_total", tensorsClosed)
+            put("tensors_alive", (tensorsCreated - tensorsClosed).coerceAtLeast(0))
+            put("results_created_total", resultsCreated)
+            put("results_closed_total", resultsClosed)
+            put("results_alive", (resultsCreated - resultsClosed).coerceAtLeast(0))
+            put("temp_bitmaps_created_total", bitmapsCreated)
+            put("temp_bitmaps_recycled_total", bitmapsRecycled)
+            put("temp_bitmaps_alive", (bitmapsCreated - bitmapsRecycled).coerceAtLeast(0))
+            put("ledger_reconciled_zero_alive", sessionsCreated == sessionsClosed && tensorsCreated == tensorsClosed && resultsCreated == resultsClosed)
+        }
+        val arr = JSONArray()
+        events.forEach { ev ->
+            arr.put(JSONObject().apply {
+                put("resource_id", ev.resourceId)
+                put("resource_type", ev.resourceType)
+                put("model_id", ev.modelId)
+                put("model_session_lifecycle_id", ev.modelSessionLifecycleId)
+                put("created_run_id", ev.createdRunId)
+                put("released_run_id", ev.releasedRunId ?: "")
+                put("current_state", ev.currentState)
+                put("timestamp_ms", ev.timestampMs)
+                put("stability_session_id", ev.stabilitySessionId)
+                put("note", ev.note)
+            })
+        }
+        val doc = JSONObject().apply {
+            put("summary", summary)
+            put("events", arr)
+        }
+        File(rootDir, "resource_ledger_events.json").writeText(doc.toString(2))
+    }
 
     suspend fun persistRunArtifacts(
         artifacts: BenchmarkRunArtifacts,
@@ -124,6 +200,8 @@ class EvidenceDiskStore(private val context: Context) {
             put("detector_run_id", artifacts.detectorResult.detectorRunId)
             put("detector_status", artifacts.detectorResult.detectorStatus)
             put("prompt_source", artifacts.detectorResult.source.name)
+            put("roi_source", artifacts.detectorResult.roiSource)
+            put("roi_confirmation_status", artifacts.detectorResult.roiConfirmationStatus)
             put("fallback_reason", artifacts.detectorResult.fallbackReason ?: "")
             put("confidence", artifacts.detectorResult.confidence.toDouble())
             put("detector_ms", artifacts.detectorResult.detectorDurationMs)
@@ -158,6 +236,8 @@ class EvidenceDiskStore(private val context: Context) {
             put("image_height", artifacts.imageHeight)
             put("mask_sha256", artifacts.maskSha256)
             put("roi_geometry_mode", artifacts.roiGeometryMode.id)
+            put("roi_source", artifacts.detectorResult.roiSource)
+            put("roi_confirmation_status", artifacts.detectorResult.roiConfirmationStatus)
             val c = artifacts.contour
             if (c != null) {
                 put("point_count", c.pointsNormalized.size)
@@ -166,6 +246,9 @@ class EvidenceDiskStore(private val context: Context) {
                 put("mask_area_ratio", c.maskAreaRatio)
                 put("component_count_before_filter", c.componentCountBeforeFilter)
                 put("boundary_closed", c.boundaryClosed)
+                put("boundary_roughness", c.boundaryRoughness)
+                put("curvature_variation", c.curvatureVariation)
+                put("compactness", c.compactness)
                 put("boundary_smoothness", c.boundarySmoothness)
                 val normArr = JSONArray()
                 c.pointsNormalized.forEach { pt ->
@@ -219,6 +302,8 @@ class EvidenceDiskStore(private val context: Context) {
             put("run_id", na.runId)
             put("model_id", na.modelId)
             put("backend", na.backend)
+            put("model_session_lifecycle_id", na.modelSessionLifecycleId)
+            put("stability_session_id", na.stabilitySessionId)
             put("session_options_created", na.sessionOptionsCreated)
             put("session_options_closed", na.sessionOptionsClosed)
             put("sessions_created", na.sessionsCreated)
@@ -234,10 +319,16 @@ class EvidenceDiskStore(private val context: Context) {
             put("release_called", na.releaseCalled)
             put("release_success", na.releaseSuccess)
             put("session_null_after_release", na.sessionNullAfterRelease)
+            put("ledger_sessions_created_total", na.ledgerSessionsCreatedTotal)
+            put("ledger_sessions_closed_total", na.ledgerSessionsClosedTotal)
+            put("ledger_sessions_alive", na.ledgerSessionsAlive)
+            put("ledger_tensors_alive", na.ledgerTensorsAlive)
+            put("ledger_results_alive", na.ledgerResultsAlive)
             put("post_error_health", na.postErrorHealth)
             put("notes", na.notes)
         }
         File(dir, "native_audit.json").writeText(naJson.toString(2))
+        persistLedgerSnapshotSync(artifacts.ledgerEventsSnapshot)
 
         // Write stability_step.json if present
         if (stabilityRecord != null) {
@@ -313,7 +404,8 @@ class EvidenceDiskStore(private val context: Context) {
     suspend fun updateMemoryAndTimingRelease(
         runRelativeDir: String,
         releaseMs: Double,
-        afterReleaseSample: MemorySample
+        afterReleaseSample: MemorySample,
+        ledgerSnapshot: List<NativeResourceLedgerEvent> = emptyList()
     ) = withContext(Dispatchers.IO) {
         val dir = File(rootDir, runRelativeDir)
         val timingFile = File(dir, "timing.json")
@@ -334,6 +426,9 @@ class EvidenceDiskStore(private val context: Context) {
             } catch (_: Throwable) {
             }
         }
+        if (ledgerSnapshot.isNotEmpty()) {
+            persistLedgerSnapshotSync(ledgerSnapshot)
+        }
         val naFile = File(dir, "native_audit.json")
         if (naFile.exists()) {
             try {
@@ -341,6 +436,13 @@ class EvidenceDiskStore(private val context: Context) {
                 json.put("release_called", true)
                 json.put("release_success", true)
                 json.put("session_null_after_release", true)
+                if (ledgerSnapshot.isNotEmpty()) {
+                    val sessionsCreated = ledgerSnapshot.count { it.resourceType == "SESSION" }
+                    val sessionsClosed = ledgerSnapshot.count { it.resourceType == "SESSION" && it.currentState != "ALIVE" }
+                    json.put("ledger_sessions_created_total", sessionsCreated)
+                    json.put("ledger_sessions_closed_total", sessionsClosed)
+                    json.put("ledger_sessions_alive", (sessionsCreated - sessionsClosed).coerceAtLeast(0))
+                }
                 naFile.writeText(json.toString(2))
             } catch (_: Throwable) {
             }
@@ -398,14 +500,42 @@ class EvidenceDiskStore(private val context: Context) {
                 exportedFiles++
             }
 
+            val readinessFile = File(rootDir, "test_matrix_readiness.json")
+            val readinessObj = if (readinessFile.exists()) {
+                try {
+                    JSONObject(readinessFile.readText())
+                } catch (_: Throwable) {
+                    null
+                }
+            } else null
+
+            val ledgerFile = File(rootDir, "resource_ledger_events.json")
+            val ledgerDoc = if (ledgerFile.exists()) {
+                try {
+                    JSONObject(ledgerFile.readText())
+                } catch (_: Throwable) {
+                    null
+                }
+            } else null
+            val ledgerSummaryJson = ledgerDoc?.optJSONObject("summary")
+
+            val isRobolectricHost = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+            val mediapipeRuntimeStatus = if (isRobolectricHost) {
+                "REAL_MEDIAPIPE_RUNTIME_PENDING_DEVICE"
+            } else {
+                "ON_DEVICE_MEDIAPIPE_RUNTIME"
+            }
+
             // 1. manifest.json
             val manifest = JSONObject().apply {
-                put("schema_version", "2.0-P0-02")
+                put("schema_version", "2.1-P0-02-R11")
                 put("project_name", "Fish-Segmentation-Benchmark-Demo")
                 put("exported_at_utc", exportedAtIso)
                 put("total_runs", runs.size)
                 put("success_runs", runs.count { it.status == RunStatus.SUCCESS.name })
                 put("failed_or_timeout_runs", runs.count { it.status != RunStatus.SUCCESS.name })
+                put("matrix_verdict_tag", readinessObj?.optString("verdict_tag", "UNVERIFIED") ?: "UNVERIFIED")
+                put("mediapipe_runtime_status", mediapipeRuntimeStatus)
                 put("offline_only", true)
             }
             writeTextEntry("manifest.json", manifest.toString(2))
@@ -485,10 +615,13 @@ class EvidenceDiskStore(private val context: Context) {
                 "run_id,model_id,timestamp_offset_ms,stage,owner,width,height,config,recycled_before,recycled_after,action,note\n"
             )
             val nativeCsv = StringBuilder(
-                "run_id,model_id,backend,session_options_created,session_options_closed,sessions_created,sessions_closed," +
+                "run_id,model_id,backend,model_session_lifecycle_id,stability_session_id," +
+                    "session_options_created,session_options_closed,sessions_created,sessions_closed," +
                     "input_tensors_created,input_tensors_closed,result_objects_created,result_objects_closed," +
                     "temp_bitmaps_created,temp_bitmaps_recycled,double_recycle_prevented,caller_bitmap_intact," +
-                    "release_called,release_success,session_null_after_release,post_error_health,notes\n"
+                    "release_called,release_success,session_null_after_release," +
+                    "ledger_sessions_created_total,ledger_sessions_closed_total,ledger_sessions_alive," +
+                    "post_error_health,notes\n"
             )
             val stabilityCsv = StringBuilder(
                 "stability_session_id,model_id,round_index,step_index,step_type,run_id," +
@@ -580,6 +713,8 @@ class EvidenceDiskStore(private val context: Context) {
                         nativeCsv.append(
                             listOf(
                                 na.optString("run_id"), na.optString("model_id"), na.optString("backend"),
+                                na.optString("model_session_lifecycle_id", "NONE"),
+                                na.optString("stability_session_id", ""),
                                 na.optInt("session_options_created"), na.optInt("session_options_closed"),
                                 na.optInt("sessions_created"), na.optInt("sessions_closed"),
                                 na.optInt("input_tensors_created"), na.optInt("input_tensors_closed"),
@@ -587,7 +722,11 @@ class EvidenceDiskStore(private val context: Context) {
                                 na.optInt("temp_bitmaps_created"), na.optInt("temp_bitmaps_recycled"),
                                 na.optInt("double_recycle_prevented"), na.optBoolean("caller_bitmap_intact"),
                                 na.optBoolean("release_called"), na.optBoolean("release_success"),
-                                na.optBoolean("session_null_after_release"), na.optString("post_error_health"),
+                                na.optBoolean("session_null_after_release"),
+                                na.optInt("ledger_sessions_created_total", 0),
+                                na.optInt("ledger_sessions_closed_total", 0),
+                                na.optInt("ledger_sessions_alive", 0),
+                                na.optString("post_error_health"),
                                 EvidenceReportBuilders.csvEscape(na.optString("notes"))
                             ).joinToString(",")
                         ).append('\n')
@@ -648,9 +787,60 @@ class EvidenceDiskStore(private val context: Context) {
             writeTextEntry("bitmap_lifecycle.csv", bmpCsv.toString())
             writeTextEntry("native_resource_lifecycle.csv", nativeCsv.toString())
             writeTextEntry("memory_stability.csv", stabilityCsv.toString())
+            if (readinessFile.exists()) {
+                writeFileEntry("test_matrix_readiness.json", readinessFile)
+            } else {
+                val fallbackReadiness = JSONObject().apply {
+                    put("admission_status", "NOT_CONFIGURED")
+                    put("assigned_slots", 0)
+                    put("total_slots", 10)
+                    put("full_matrix_pass_eligible", false)
+                    put("verdict_tag", "UNVERIFIED")
+                }
+                writeTextEntry("test_matrix_readiness.json", fallbackReadiness.toString(2))
+            }
+            if (File(rootDir, "test_matrix_slots.json").exists()) {
+                writeFileEntry("test_matrix_slots.json", File(rootDir, "test_matrix_slots.json"))
+            }
+            if (ledgerFile.exists()) {
+                writeFileEntry("resource_ledger_events.json", ledgerFile)
+            } else {
+                val emptyLedger = JSONObject().apply {
+                    put("summary", JSONObject().apply {
+                        put("sessions_created_total", 0)
+                        put("sessions_closed_total", 0)
+                        put("sessions_alive", 0)
+                        put("ledger_reconciled_zero_alive", true)
+                    })
+                    put("events", JSONArray())
+                }
+                writeTextEntry("resource_ledger_events.json", emptyLedger.toString(2))
+            }
+            val ledgerCsv = StringBuilder(
+                "resource_id,resource_type,model_id,model_session_lifecycle_id,created_run_id,released_run_id,current_state,timestamp_ms,stability_session_id,note\n"
+            )
+            val evArr = ledgerDoc?.optJSONArray("events") ?: JSONArray()
+            for (i in 0 until evArr.length()) {
+                val ev = evArr.getJSONObject(i)
+                ledgerCsv.append(
+                    listOf(
+                        ev.optString("resource_id"),
+                        ev.optString("resource_type"),
+                        ev.optString("model_id"),
+                        ev.optString("model_session_lifecycle_id"),
+                        ev.optString("created_run_id"),
+                        ev.optString("released_run_id"),
+                        ev.optString("current_state"),
+                        ev.optLong("timestamp_ms"),
+                        ev.optString("stability_session_id"),
+                        EvidenceReportBuilders.csvEscape(ev.optString("note"))
+                    ).joinToString(",")
+                ).append('\n')
+            }
+            writeTextEntry("resource_ledger_events.csv", ledgerCsv.toString())
             writeTextEntry(
                 "model_release_report.json",
-                EvidenceReportBuilders.buildModelReleaseReportJson(exportedAtIso, runs, nativeAuditsByRun)
+                EvidenceReportBuilders.buildModelReleaseReportJson(exportedAtIso, runs, nativeAuditsByRun, ledgerSummaryJson)
             )
             writeTextEntry(
                 "full_stacktrace.txt",

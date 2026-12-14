@@ -34,9 +34,11 @@ class FishDetectorEngine {
     fun buildFixedControlPrompt(
         fixedManualPointNorm: Pair<Float, Float>? = null,
         fixedManualRoiNorm: RectF? = null,
+        roiVerifiedByUser: Boolean = false,
         sharedAcrossModels: Boolean = true
     ): DetectorResult {
         val tStart = SystemClock.elapsedRealtimeNanos()
+        val hasCustomPrompt = fixedManualPointNorm != null || fixedManualRoiNorm != null
         val roi = fixedManualRoiNorm ?: if (fixedManualPointNorm != null) {
             buildBoxAroundPoint(
                 fixedManualPointNorm.first,
@@ -49,6 +51,13 @@ class FishDetectorEngine {
         }
         val expanded = expandBox(roi, marginFraction = 0.18f)
         val point = fixedManualPointNorm ?: Pair(roi.centerX(), roi.centerY())
+        val isVerified = roiVerifiedByUser
+        val roiSource = when {
+            isVerified -> "USER_MANUAL_CONFIRMED"
+            hasCustomPrompt -> "CUSTOM_UNVERIFIED_ROI"
+            else -> "DEFAULT_UNVERIFIED_ROI"
+        }
+        val confirmationStatus = if (isVerified) "ROI_CONFIRMED" else "ROI_UNVERIFIED"
         val tEnd = SystemClock.elapsedRealtimeNanos()
         return DetectorResult(
             detectorRunId = "det_fixed_${UUID.randomUUID().toString().take(8)}",
@@ -62,7 +71,9 @@ class FishDetectorEngine {
             detectorDurationMs = 0.0,
             promptGenDurationMs = (tEnd - tStart) / 1_000_000.0,
             trackingLabel = "fixed_control_prompt",
-            sharedAcrossModels = sharedAcrossModels
+            sharedAcrossModels = sharedAcrossModels,
+            roiSource = roiSource,
+            roiConfirmationStatus = confirmationStatus
         )
     }
 
@@ -131,6 +142,9 @@ class FishDetectorEngine {
         val expandedRoi = expandBox(bestBoxNorm, marginFraction = 0.18f)
         val tPromptEnd = SystemClock.elapsedRealtimeNanos()
 
+        val roiSourceLabel = if (source == PromptSource.DETECTOR_FALLBACK) "DETECTOR_FALLBACK" else "AUTO_MLKIT_DETECTOR"
+        val confirmLabel = if (source == PromptSource.DETECTOR_FALLBACK) "ROI_UNVERIFIED" else "AUTO_DETECTED"
+
         DetectorResult(
             detectorRunId = detRunId,
             detectorStatus = status,
@@ -143,17 +157,20 @@ class FishDetectorEngine {
             detectorDurationMs = (tDetectEnd - tDetectStart) / 1_000_000.0,
             promptGenDurationMs = (tPromptEnd - tDetectEnd) / 1_000_000.0,
             trackingLabel = label,
-            sharedAcrossModels = sharedAcrossModels
+            sharedAcrossModels = sharedAcrossModels,
+            roiSource = roiSourceLabel,
+            roiConfirmationStatus = confirmLabel
         )
     }
 
     suspend fun detectOrUseFixedPrompt(
         bitmap: Bitmap,
         fixedManualPointNorm: Pair<Float, Float>? = null,
-        fixedManualRoiNorm: RectF? = null
+        fixedManualRoiNorm: RectF? = null,
+        roiVerifiedByUser: Boolean = false
     ): DetectorResult {
         return if (fixedManualPointNorm != null || fixedManualRoiNorm != null) {
-            buildFixedControlPrompt(fixedManualPointNorm, fixedManualRoiNorm, sharedAcrossModels = false)
+            buildFixedControlPrompt(fixedManualPointNorm, fixedManualRoiNorm, roiVerifiedByUser, sharedAcrossModels = false)
         } else {
             detectAutoOnce(bitmap, sharedAcrossModels = false)
         }

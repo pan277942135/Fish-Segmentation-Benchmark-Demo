@@ -76,6 +76,13 @@ enum class PromptSource {
     FIXED_MANUAL_PROMPT
 }
 
+enum class MatrixAdmissionStatus(val label: String) {
+    EMPTY_FORBIDDEN("BLOCKED_EMPTY"),
+    DUPLICATE_SHA_FORBIDDEN("BLOCKED_DUPLICATE_SHA"),
+    PARTIAL_MATRIX("PARTIAL_MATRIX"),
+    FULL_MATRIX("FULL_MATRIX")
+}
+
 enum class TestImageCategory(val id: String, val label: String) {
     HIGH_CONTRAST_CLEAN("high_contrast_clean", "1. 纯色高对比"),
     COMPLEX_DECK_CLUTTER("complex_deck_clutter", "2. 船板/水桶杂物背景"),
@@ -84,6 +91,15 @@ enum class TestImageCategory(val id: String, val label: String) {
     MULTI_FISH_OR_SLENDER_TAIL("multi_fish_or_slender_tail", "5. 多鱼干扰/细长长尾")
 }
 
+data class ConfirmedRoiPrompt(
+    val imageSha256: String,
+    val roiNorm: RectF,
+    val promptPointNorm: Pair<Float, Float>,
+    val roiVerifiedByUser: Boolean,
+    val roiSource: String,
+    val roiConfirmationStatus: String
+)
+
 data class MatrixSlotItem(
     val slotId: String,
     val category: TestImageCategory,
@@ -91,9 +107,28 @@ data class MatrixSlotItem(
     val imageSourceType: String = "UNASSIGNED", // CUSTOM_GALLERY / BUNDLED_SAMPLE / UNASSIGNED
     val controlRoiNorm: RectF = RectF(0.14f, 0.22f, 0.86f, 0.78f),
     val controlPointNorm: Pair<Float, Float> = Pair(0.50f, 0.50f),
+    val roiVerifiedByUser: Boolean = false,
+    val roiConfirmationStatus: String = "ROI_UNVERIFIED",
+    val roiSource: String = "DEFAULT_UNVERIFIED_ROI",
     val referenceMaskBinary: BooleanArray? = null,
     val referenceMaskWidth: Int = 0,
     val referenceMaskHeight: Int = 0
+)
+
+data class MatrixReadinessReport(
+    val admissionStatus: MatrixAdmissionStatus,
+    val assignedSlots: Int,
+    val totalSlots: Int,
+    val uniqueShaCount: Int,
+    val duplicateShas: List<String>,
+    val customGalleryCount: Int,
+    val bundledSampleCount: Int,
+    val allCategoriesCovered: Boolean,
+    val verifiedRoiCount: Int,
+    val unverifiedRoiCount: Int,
+    val fullMatrixPassEligible: Boolean,
+    val verdictTag: String, // BLOCKED / PARTIAL_MATRIX / FULL_MATRIX_PASS_ELIGIBLE
+    val blockingReason: String?
 )
 
 data class ModelResourceSpec(
@@ -129,7 +164,9 @@ data class DetectorResult(
     val detectorDurationMs: Double,
     val promptGenDurationMs: Double,
     val trackingLabel: String,
-    val sharedAcrossModels: Boolean = false
+    val sharedAcrossModels: Boolean = false,
+    val roiSource: String = "AUTO_DETECTOR",
+    val roiConfirmationStatus: String = "ROI_UNVERIFIED"
 )
 
 data class StageTimings(
@@ -146,7 +183,6 @@ data class StageTimings(
     val segmentToContourVisibleMs: Double,
     val fullTestE2eMs: Double,
     val modelReleaseMs: Double = 0.0,
-    // EdgeSAM detailed breakdown
     val encoderExecMs: Double? = null,
     val encoderOutputReadMs: Double? = null,
     val decoderExecMs: Double? = null,
@@ -190,6 +226,9 @@ data class ContourResult(
     val maskAreaRatio: Double,
     val componentCountBeforeFilter: Int,
     val boundaryClosed: Boolean = true,
+    val boundaryRoughness: Double = 0.0,
+    val curvatureVariation: Double = 0.0,
+    val compactness: Double = 0.0,
     val boundarySmoothness: Double = 0.0
 )
 
@@ -199,6 +238,9 @@ data class SegmentationQualityMetrics(
     val promptContainment: Boolean,
     val promptDistancePx: Double,
     val contourClosure: Boolean,
+    val boundaryRoughness: Double,
+    val curvatureVariation: Double,
+    val compactness: Double,
     val boundarySmoothness: Double,
     val referenceIou: Double? = null,
     val referenceDice: Double? = null,
@@ -220,10 +262,25 @@ data class BitmapLifecycleEvent(
     val timestampOffsetMs: Long
 )
 
+data class NativeResourceLedgerEvent(
+    val resourceId: String,
+    val resourceType: String, // SESSION_OPTIONS / SESSION / TENSOR / RESULT / BITMAP
+    val modelId: String,
+    val modelSessionLifecycleId: String,
+    val createdRunId: String,
+    val releasedRunId: String?,
+    val currentState: String, // ALIVE / CLOSED / RECYCLED / DOUBLE_RECYCLE_PREVENTED
+    val timestampMs: Long,
+    val stabilitySessionId: String = "",
+    val note: String = ""
+)
+
 data class NativeResourceAudit(
     val runId: String,
     val modelId: String,
     val backend: String,
+    val modelSessionLifecycleId: String,
+    val stabilitySessionId: String,
     val sessionOptionsCreated: Int,
     val sessionOptionsClosed: Int,
     val sessionsCreated: Int,
@@ -239,6 +296,11 @@ data class NativeResourceAudit(
     val releaseCalled: Boolean,
     val releaseSuccess: Boolean,
     val sessionNullAfterRelease: Boolean,
+    val ledgerSessionsCreatedTotal: Int,
+    val ledgerSessionsClosedTotal: Int,
+    val ledgerSessionsAlive: Int,
+    val ledgerTensorsAlive: Int,
+    val ledgerResultsAlive: Int,
     val postErrorHealth: String,
     val notes: String
 )
@@ -342,6 +404,7 @@ data class BenchmarkRunArtifacts(
     val testMode: TestMode,
     val comparisonMode: String,
     val comparisonGroupId: String,
+    val matrixAdmissionStatus: String,
     val roiGeometryMode: RoiGeometryMode,
     val matrixCategory: String,
     val requestedBackend: InferenceBackend,
@@ -367,6 +430,7 @@ data class BenchmarkRunArtifacts(
     val qualityMetrics: SegmentationQualityMetrics?,
     val bitmapEvents: List<BitmapLifecycleEvent>,
     val nativeAudit: NativeResourceAudit,
+    val ledgerEventsSnapshot: List<NativeResourceLedgerEvent>,
     val originalMaskBitmap: Bitmap?,
     val processedMaskBitmap: Bitmap?,
     val overlayBitmap: Bitmap?,
